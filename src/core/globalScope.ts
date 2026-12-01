@@ -55,18 +55,19 @@ export function getViewportSize(): { width: number; height: number } {
   };
 }
 
-/**
- * Get current page URL without hash
- */
-export function getPageUrl(): string {
-  return (globalScope.location?.href.split("#")[0] as string | undefined) ?? "";
+/** Keep hash-router paths while ignoring document fragments and root aliases. */
+export function normalizePageUrl(pageUrl: string): string {
+  try {
+    const url = new URL(pageUrl, globalScope.location?.href);
+    if (!/^#!?\/.+/.test(url.hash)) url.hash = "";
+    return url.toString();
+  } catch {
+    return pageUrl.split("#")[0];
+  }
 }
 
-/**
- * Get current full URL (including hash, for SPA routing)
- */
-export function getFullUrl(): string {
-  return (globalScope.location?.href as string | undefined) ?? "";
+export function getPageUrl(): string {
+  return normalizePageUrl(globalScope.location?.href ?? "");
 }
 
 /**

@@ -1,4 +1,5 @@
 import type { CommentApiConfig, CommentInput, CommentItem } from "../types";
+import { getPageUrl } from "../core/globalScope";
 
 // Shape returned by GET /api/v1/projects/:id/comments
 interface GetCommentDto {
@@ -59,7 +60,7 @@ export class CommentService {
   private config: CommentApiConfig;
 
   constructor(config: CommentApiConfig = {}, pageUrl?: string) {
-    this.pageUrl = pageUrl ?? globalThis.location.href.split("#")[0];
+    this.pageUrl = pageUrl ?? getPageUrl();
     this.config = {
       mode: "local",
       ...config,
@@ -74,10 +75,6 @@ export class CommentService {
     this.pageUrl = pageUrl;
   }
 
-  private get storageKey(): string {
-    return `devver-comments:${this.pageUrl}`;
-  }
-
   private shouldUseApi(): boolean {
     return Boolean(
       this.config.mode === "api" &&
@@ -87,6 +84,7 @@ export class CommentService {
   }
 
   public async fetchComments(): Promise<CommentItem[]> {
+    const pageUrl = this.pageUrl;
     if (this.shouldUseApi()) {
       try {
         const { baseUrl, projectId, repo, branch } = this.config;
@@ -113,7 +111,7 @@ export class CommentService {
       }
     }
 
-    return this.readLocal();
+    return this.readLocal(pageUrl);
   }
 
   public async createComment(input: CommentInput, authorName?: string, guestEmail?: string): Promise<CommentItem> {
@@ -177,9 +175,8 @@ export class CommentService {
       author: authorName || "Anonyme",
     };
 
-    const current = this.readLocal();
-    const next = [...current, comment];
-    this.writeLocal(next);
+    const current = this.readLocal(input.pageUrl);
+    this.writeLocal(input.pageUrl, [...current, comment]);
     return comment;
   }
 
@@ -216,9 +213,9 @@ export class CommentService {
     return new Error(`API error ${status}`);
   }
 
-  private readLocal(): CommentItem[] {
+  private readLocal(pageUrl: string): CommentItem[] {
     try {
-      const raw = localStorage.getItem(this.storageKey);
+      const raw = localStorage.getItem(`devver-comments:${pageUrl}`);
       if (!raw) return [];
       const parsed = JSON.parse(raw) as unknown;
       if (!Array.isArray(parsed)) return [];
@@ -229,9 +226,9 @@ export class CommentService {
     }
   }
 
-  private writeLocal(comments: CommentItem[]): void {
+  private writeLocal(pageUrl: string, comments: CommentItem[]): void {
     try {
-      localStorage.setItem(this.storageKey, JSON.stringify(comments));
+      localStorage.setItem(`devver-comments:${pageUrl}`, JSON.stringify(comments));
     } catch (error) {
       console.warn("[DevverOverlay] Unable to persist local comments", error);
     }

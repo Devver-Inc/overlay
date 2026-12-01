@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Devver Overlay anchor regression</title>
+<h1>Comment anchor regression</h1>
+<pre id="results" role="status">Running…</pre>
+<script type="module">
+  // Run in a browser against the bundle produced by npm run build.
+  const output = document.querySelector("#results");
+  const bundleUrl = new URL("../public/devver-overlay.iife.js", location.href);
+  const comments = [];
+  const order = '<button data-testid="action"><span>Order</span></button>';
+  const actions = `${order}<button data-testid="action">Cancel</button>`;
+  const insertBefore = `<button data-testid="action">Save for later</button>`;
+  const page = (buttons) => `<!doctype html><style>
+    button { display: block; width: 250px; height: 40px; margin: 12px 0; }
+    @media (max-width: 500px) { button { width: 160px; margin-left: 100px; } }
+  </style><main id="cart">${buttons}</main>`;
+  let frame;
+
+  function assert(value, message) {
+    if (!value) throw new Error(message);
+    output.textContent += `\nPASS ${message}`;
+  }
+
+  async function waitFor(condition, message) {
+    const deadline = performance.now() + 3000;
+    while (!condition()) {
+      if (performance.now() > deadline) throw new Error(message);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  async function openPreview(buttons) {
+    frame?.remove();
+    frame = document.createElement("iframe");
+    frame.title = "Test preview";
+    frame.style.cssText = "width:820px;height:460px;border:1px solid";
+    await new Promise((resolve) => {
+      frame.onload = resolve;
+      frame.srcdoc = page(buttons);
+      document.body.appendChild(frame);
+    });
+
+    const win = frame.contentWindow;
+    const doc = win.document;
+    win.fetch = async (url, options) => {
+      if (!String(url).startsWith("https://example.invalid/api/")) {
+        throw new Error(`Unexpected request ${url}`);
+      }
+      if (options?.method === "POST") {
+        const { content, position } = JSON.parse(options.body);
+        const comment = {
+          id: String(comments.length + 1), content, position,
+          createdAt: new Date().toISOString(), author: { name: "Reviewer" },
+        };
+        comments.push(comment);
+        return win.Response.json(comment);
+      }
+      return win.Response.json({ data: comments });
+    };
+
+    await new Promise((resolve, reject) => {
+      const script = doc.createElement("script");
+      script.onload = resolve;
+      script.onerror = () => reject(new Error(`Unable to load ${bundleUrl}`));
+      script.src = bundleUrl;
+      doc.body.appendChild(script);
+    });
+
+    win.DevverOverlay.configureComments({
+      mode: "api", baseUrl: "https://example.invalid/api", projectId: "anchor-regression",
+    });
+    return { win, doc, overlay: doc.querySelector("#devver-overlay-root").shadowRoot };
+  }
+
+  const findButton = (doc, text) => [...doc.querySelectorAll("#cart button")]
+    .find((button) => button.textContent.trim() === text);
+
+  const pins = (preview) => [...preview.overlay.querySelectorAll(".devver-comment-pin:not(.devver-comment-pin-preview)")];
+
+  function pinOver(preview, label) {
+    const button = findButton(preview.doc, label);
+    const pin = pins(preview)[0];
+    if (!button || !pin) return false;
+    const rect = button.getBoundingClientRect();
+    return Math.abs(parseFloat(pin.style.left) - (rect.left + rect.width / 2)) < 2 &&
+      Math.abs(parseFloat(pin.style.top) - (rect.top + rect.height / 2)) < 2;
+  }
+
+  async function commentOn(preview, label, text) {
+    const { top, left, width, height } = findButton(preview.doc, label).getBoundingClientRect();
+    const point = { clientX: left + width / 2, clientY: top + height / 2 };
+    preview.win.DevverOverlay.enableComments();
+    preview.doc.elementFromPoint(point.clientX, point.clientY).dispatchEvent(
+      new preview.win.MouseEvent("click", { ...point, bubbles: true, composed: true, cancelable: true }),
+    );
+    preview.overlay.querySelector("textarea").value = text;
+    preview.overlay.querySelector("form").requestSubmit();
+    await waitFor(() => comments.some((item) => item.content === text), "Comment was not saved");
+    await waitFor(() => pins(preview).length === 1, "Pin was not rendered");
+  }
+
+  try {
+    const preview = await openPreview(actions);
+    await commentOn(preview, "Order", "Check the Order button");
+    assert(pinOver(preview, "Order"), "A new comment appears over the selected button");
+
+    preview.doc.querySelector("#cart").insertAdjacentHTML("afterbegin", insertBefore);
+    await waitFor(() => pinOver(preview, "Order"), "Pin did not follow the repeated button after insertion");
+    assert(pinOver(preview, "Order"), "Inserting a button with the same test ID preserves the target");
+
+    frame.style.width = "410px";
+    await waitFor(() => preview.win.innerWidth < 500 && pinOver(preview, "Order"), "Pin did not follow the narrow layout");
+    assert(pinOver(preview, "Order"), "The pin follows the responsive layout");
+
+    const route = new URL(preview.win.location.href);
+    route.hash = "/help";
+    preview.win.history.pushState({}, "", route);
+    await waitFor(() => pins(preview).length === 0, "The previous route's pin is still visible");
+    await commentOn(preview, "Cancel", "Help page comment");
+    assert(pinOver(preview, "Cancel"), "A second SPA route shows its own pin");
+    route.hash = "/";
+    preview.win.history.replaceState({}, "", route);
+    await waitFor(() => pins(preview).length === 1 && pinOver(preview, "Order"), "The first route did not restore its pin");
+    assert(pinOver(preview, "Order"), "Returning to the SPA route restores the original pin");
+
+    const redeployed = await openPreview(insertBefore + actions);
+    await waitFor(() => pinOver(redeployed, "Order"), "The redeployed preview did not restore the target");
+    assert(pinOver(redeployed, "Order"), "A fresh preview resolves the stored anchor after the layout changes");
+
+    findButton(redeployed.doc, "Order").remove();
+    await waitFor(() => pins(redeployed).length === 0, "A pin remained visible after its target was removed");
+    redeployed.overlay.querySelector('button[aria-label="Liste des commentaires"]').click();
+    const comment = [...redeployed.overlay.querySelectorAll(".devver-comment-drawer-item")]
+      .find((item) => item.textContent.includes("Check the Order button"));
+    assert(comment?.textContent.includes("Ancrage indisponible"), "The drawer keeps the comment and flags its missing anchor");
+    comment.click();
+    assert(redeployed.overlay.querySelector(".devver-overlay-body")?.textContent.includes("Check the Order button"),
+      "The full comment remains readable after its anchor disappears");
+
+    redeployed.doc.querySelector("#cart").insertAdjacentHTML("beforeend", order);
+    await waitFor(() => pinOver(redeployed, "Order"), "Remounting the target did not restore the pin");
+    assert(pinOver(redeployed, "Order"), "Remounting the target restores the pin without refreshing the page");
+
+    const originalPosition = comments[0].position;
+    for (const [id, anchor] of [["legacy-selector", "#legacy-target"], ["legacy-coordinates", ""]]) {
+      comments.push({ ...comments[0], id, content: id, position: { ...originalPosition, anchor } });
+    }
+    const legacy = await openPreview(actions + '<button id="legacy-target">Legacy anchor</button>');
+    await waitFor(() => pins(legacy).length === 3, "A legacy pin was not rendered");
+    const [selectorPin, coordinatePin] = ["legacy-selector", "legacy-coordinates"]
+      .map((content) => pins(legacy).find((pin) => pin.title === content));
+    const legacyRect = legacy.doc.querySelector("#legacy-target").getBoundingClientRect();
+    assert(Math.abs(parseFloat(selectorPin.style.top) - (legacyRect.top + legacyRect.height / 2)) < 2,
+      "A legacy CSS selector still positions its pin");
+    assert(Math.abs(parseFloat(coordinatePin.style.top) - originalPosition.normY * legacy.doc.documentElement.scrollHeight) < 2,
+      "A legacy coordinate-only comment still positions its pin");
+
+    output.textContent += "\nAll checks passed.";
+  } catch (error) {
+    output.textContent += `\nFAIL ${error.message}`;
+    throw error;
+  }
+</script>
+</html>
