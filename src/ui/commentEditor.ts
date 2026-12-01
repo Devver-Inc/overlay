@@ -34,6 +34,7 @@ function escapeHtml(text: string): string {
 export class CommentEditor {
   private editor: HTMLElement | null = null;
   private readonly container: HTMLElement | ShadowRoot;
+  private frame = 0;
 
   constructor(container: HTMLElement | ShadowRoot) {
     this.container = container;
@@ -138,7 +139,7 @@ export class CommentEditor {
     this.editor = editor;
 
     // Auto-focus textarea
-    requestAnimationFrame(() => {
+    this.frame = requestAnimationFrame(() => {
       (textarea as HTMLTextAreaElement)?.focus();
     });
   }
@@ -157,6 +158,7 @@ export class CommentEditor {
    * Close and remove the editor
    */
   public close(): void {
+    cancelAnimationFrame(this.frame);
     this.editor?.remove();
     this.editor = null;
   }

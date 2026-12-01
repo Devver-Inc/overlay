@@ -52,6 +52,8 @@ const devverOverlay = new DevverOverlay();
  * Accessible via `window.DevverOverlay` or `DevverOverlay`
  */
 const api: DevverOverlayAPI = {
+  refreshPositions: () => devverOverlay.refreshPositions(),
+  destroy: () => devverOverlay.destroy(),
   /**
    * Show a modal overlay
    * @param options - Modal configuration options

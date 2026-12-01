@@ -1,4 +1,5 @@
 import type { CommentApiConfig, CommentInput, CommentItem } from "../types";
+import { getPageUrl, normalizePageUrl } from "../core/globalScope";
 
 // Shape returned by GET /api/v1/projects/:id/comments
 interface GetCommentDto {
@@ -57,25 +58,32 @@ function mapDtoToCommentItem(dto: GetCommentDto): CommentItem {
 export class CommentService {
   private pageUrl: string;
   private config: CommentApiConfig;
+  private readonly localCache = new Map<string, CommentItem[]>();
+  private routeBindings: Map<string, string> | undefined;
+  private readonly onStorage = (event: StorageEvent): void => {
+    if (!event.key || event.key.startsWith("devver-comments:") || event.key.startsWith("devver-comment-routes:")) {
+      this.localCache.clear();
+      this.routeBindings = undefined;
+    }
+  };
 
   constructor(config: CommentApiConfig = {}, pageUrl?: string) {
-    this.pageUrl = pageUrl ?? globalThis.location.href.split("#")[0];
+    this.pageUrl = pageUrl ?? getPageUrl();
     this.config = {
       mode: "local",
       ...config,
     };
+    globalThis.addEventListener?.("storage", this.onStorage);
   }
 
   public updateConfig(config: CommentApiConfig): void {
     this.config = { ...this.config, ...config };
+    this.routeBindings = undefined;
+    this.localCache.clear();
   }
 
   public updatePageUrl(pageUrl: string): void {
     this.pageUrl = pageUrl;
-  }
-
-  private get storageKey(): string {
-    return `devver-comments:${this.pageUrl}`;
   }
 
   private shouldUseApi(): boolean {
@@ -87,6 +95,7 @@ export class CommentService {
   }
 
   public async fetchComments(): Promise<CommentItem[]> {
+    const pageUrl = this.pageUrl;
     if (this.shouldUseApi()) {
       try {
         const { baseUrl, projectId, repo, branch } = this.config;
@@ -104,7 +113,7 @@ export class CommentService {
         }
 
         const data = (await response.json()) as PaginatedResponse<GetCommentDto>;
-        return data.data.map(mapDtoToCommentItem);
+        return this.applyRouteBindings(data.data.map(mapDtoToCommentItem));
       } catch (error) {
         if (this.config.requiresAuth || error instanceof CommentApiAuthError) {
           throw error;
@@ -113,7 +122,56 @@ export class CommentService {
       }
     }
 
-    return this.readLocal();
+    // Older versions stripped hash-router paths. Keep those comments accessible
+    // without guessing which route originally contained them.
+    const documentUrl = pageUrl.split("#")[0];
+    const legacy = documentUrl === pageUrl ? [] : this.readLocal(documentUrl);
+    const comments = new Map(legacy.map((comment) => [comment.id, comment]));
+    for (const comment of this.readLocal(pageUrl)) comments.set(comment.id, comment);
+    return this.applyRouteBindings([...comments.values()]);
+  }
+
+  private get routeBindingsKey(): string {
+    const { mode, baseUrl, projectId, repo, branch } = this.config;
+    return `devver-comment-routes:${JSON.stringify([mode, baseUrl, projectId, repo, branch])}`;
+  }
+
+  private getRouteBindings(): Map<string, string> {
+    if (!this.routeBindings) {
+      try {
+        const parsed: unknown = JSON.parse(localStorage.getItem(this.routeBindingsKey) ?? "[]");
+        this.routeBindings = new Map(Array.isArray(parsed) ? parsed.filter(
+          (entry): entry is [string, string] => Array.isArray(entry) && entry.length === 2 &&
+            typeof entry[0] === "string" && typeof entry[1] === "string",
+        ) : []);
+      } catch {
+        this.routeBindings = new Map();
+      }
+    }
+    return this.routeBindings;
+  }
+
+  private applyRouteBindings(comments: CommentItem[]): CommentItem[] {
+    const bindings = this.getRouteBindings();
+    return comments.map((comment) => {
+      const pageUrl = bindings.get(comment.id);
+      return pageUrl ? { ...comment, pageUrl } : comment;
+    });
+  }
+
+  /** A browser preference; the backend currently has no position-update API. */
+  public bindCommentToPage(comment: CommentItem, pageUrl: string): CommentItem {
+    const bindings = new Map(this.getRouteBindings());
+    bindings.set(comment.id, normalizePageUrl(pageUrl));
+    localStorage.setItem(this.routeBindingsKey, JSON.stringify([...bindings]));
+    this.routeBindings = bindings;
+    return { ...comment, pageUrl: normalizePageUrl(pageUrl) };
+  }
+
+  public destroy(): void {
+    globalThis.removeEventListener?.("storage", this.onStorage);
+    this.localCache.clear();
+    this.routeBindings = undefined;
   }
 
   public async createComment(input: CommentInput, authorName?: string, guestEmail?: string): Promise<CommentItem> {
@@ -177,9 +235,8 @@ export class CommentService {
       author: authorName || "Anonyme",
     };
 
-    const current = this.readLocal();
-    const next = [...current, comment];
-    this.writeLocal(next);
+    const current = this.readLocal(input.pageUrl);
+    this.writeLocal(input.pageUrl, [...current, comment]);
     return comment;
   }
 
@@ -216,22 +273,32 @@ export class CommentService {
     return new Error(`API error ${status}`);
   }
 
-  private readLocal(): CommentItem[] {
+  private readLocal(pageUrl: string): CommentItem[] {
+    const cached = this.localCache.get(pageUrl);
+    if (cached) return cached;
     try {
-      const raw = localStorage.getItem(this.storageKey);
-      if (!raw) return [];
+      const raw = localStorage.getItem(`devver-comments:${pageUrl}`);
+      if (!raw) {
+        this.localCache.set(pageUrl, []);
+        return [];
+      }
       const parsed = JSON.parse(raw) as unknown;
       if (!Array.isArray(parsed)) return [];
-      return parsed as CommentItem[];
+      const comments = (parsed as CommentItem[]).filter((comment) =>
+        comment && typeof comment.id === "string" && typeof comment.text === "string" && typeof comment.pageUrl === "string",
+      );
+      this.localCache.set(pageUrl, comments);
+      return comments;
     } catch (error) {
       console.warn("[DevverOverlay] Unable to read local comments", error);
       return [];
     }
   }
 
-  private writeLocal(comments: CommentItem[]): void {
+  private writeLocal(pageUrl: string, comments: CommentItem[]): void {
     try {
-      localStorage.setItem(this.storageKey, JSON.stringify(comments));
+      localStorage.setItem(`devver-comments:${pageUrl}`, JSON.stringify(comments));
+      this.localCache.set(pageUrl, comments);
     } catch (error) {
       console.warn("[DevverOverlay] Unable to persist local comments", error);
     }

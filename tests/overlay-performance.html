@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Overlay performance benchmark</title>
+<h1>Overlay performance benchmark</h1>
+<p>Instrumented synthetic scroll events with 100, 500 and 1000 comments. Optional ?baseline=/path/to/old-bundle.js.</p>
+<pre id="results" role="status">Running...</pre>
+<script type="module">
+import { sleep, waitFor, pins, openPreview, dto } from './overlay-test-utils.js';
+const out = document.querySelector('#results');
+const results = window.benchmarkResults = [];
+const baseline = new URLSearchParams(location.search).get('baseline');
+const versions = baseline ? [['baseline', new URL(baseline, location.href).href], ['current', undefined]] : [['current', undefined]];
+let preview;
+try {
+  for (const [version, bundle] of versions) {
+    for (const shared of [false, true]) {
+      for (const count of [100, 500, 1000]) {
+        const elements = shared ? 1 : count;
+        const html = '<main>' + Array.from({ length: elements }, (_, i) => `<button id="target-${i}">Action ${i}</button>`).join('') + '</main>';
+        preview = await openPreview(html, { bundle, instrument: true, comments: (win) => Array.from({ length: count }, (_, i) => dto(win, i, `#target-${shared ? 0 : i}`)) });
+        await waitFor(() => pins(preview).length === count, 'Pins not initialized');
+        // The baseline has delayed startup retries up to two seconds.
+        await sleep(version === 'baseline' ? 2200 : 150);
+        preview.resetMetrics();
+        for (let frame = 0; frame < 20; frame++) {
+          preview.win.dispatchEvent(new preview.win.Event('scroll'));
+          await new Promise(requestAnimationFrame);
+        }
+        await sleep(50);
+        const { queries, rects, writes, frames, durations } = preview.metrics;
+        const sorted = durations.toSorted((a, b) => a - b);
+        const row = { version, count, shared, frames, queries, rects, writes, medianMs: sorted[Math.floor(sorted.length / 2)] ?? 0, p95Ms: sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * .95))] ?? 0 };
+        results.push(row);
+        out.textContent += '\n' + JSON.stringify(row);
+        preview.close();
+      }
+    }
+  }
+  out.textContent += '\nDONE';
+} catch (error) {
+  out.textContent += '\nFAIL ' + error.stack;
+  preview?.close();
+  throw error;
+}
+</script>

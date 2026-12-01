@@ -13,6 +13,8 @@ export class Modal {
   private overlay: HTMLElement | null = null;
   private options: OverlayOptions = {};
   private readonly container: HTMLElement | ShadowRoot;
+  private closeTimer: ReturnType<typeof setTimeout> | undefined;
+  private frame = 0;
 
   constructor(container: HTMLElement | ShadowRoot) {
     this.container = container;
@@ -47,14 +49,17 @@ export class Modal {
    */
   public close(): void {
     if (!this.overlay) return;
+    clearTimeout(this.closeTimer);
 
     const overlayToRemove = this.overlay;
     overlayToRemove.classList.remove("devver-overlay-active");
 
-    setTimeout(() => {
+    this.closeTimer = setTimeout(() => {
       overlayToRemove.remove();
-      this.overlay = null;
-      this.options.onClose?.();
+      if (this.overlay === overlayToRemove) {
+        this.overlay = null;
+        this.options.onClose?.();
+      }
     }, 300);
   }
 
@@ -62,6 +67,8 @@ export class Modal {
    * Close immediately without animation
    */
   private closeImmediate(): void {
+    clearTimeout(this.closeTimer);
+    cancelAnimationFrame(this.frame);
     if (this.overlay) {
       this.overlay.remove();
       this.overlay = null;
@@ -73,6 +80,10 @@ export class Modal {
    */
   public isOpen(): boolean {
     return this.overlay !== null;
+  }
+
+  public destroy(): void {
+    this.closeImmediate();
   }
 
   /**
@@ -104,7 +115,7 @@ export class Modal {
     this.container.appendChild(this.overlay);
 
     // Trigger animation
-    requestAnimationFrame(() => {
+    this.frame = requestAnimationFrame(() => {
       this.overlay?.classList.add("devver-overlay-active");
     });
   }

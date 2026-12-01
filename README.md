@@ -85,7 +85,24 @@ DevverOverlay.configureComments({
 DevverOverlay.show({ title: "Info", content: "<p>Hello</p>" });
 DevverOverlay.close();
 DevverOverlay.isOpen();
+
+// Recalcul explicite après une animation JavaScript du site hôte
+DevverOverlay.refreshPositions();
+
+// Retirer l’overlay et libérer ses observateurs et écouteurs
+DevverOverlay.destroy();
 ```
+
+Pour un ancrage durable, attribuez une valeur unique et stable à l’élément :
+`<button data-devver-anchor="cart-submit">Commander</button>`.
+Le texte peut ensuite changer sans déplacer le commentaire vers un autre élément.
+Les listes qui réutilisent leurs éléments HTML doivent exposer la clé métier de
+la ligne avec `data-id`, afin de distinguer les différentes lignes.
+
+Les commentaires des anciennes versions dont la route avec `#` a été perdue
+restent accessibles dans la liste avec « Page à confirmer ». « Afficher sur cette
+page » associe le commentaire à la route courante dans ce navigateur, sans
+modifier la position enregistrée sur le serveur.
 
 ### Configuration auto Devver + Logto
 
@@ -144,6 +161,19 @@ npm run dev      # Serveur de dev Vite
 npm run build    # Build production
 npm run preview  # Preview du build
 ```
+
+Après `npm run build`, servir la racine du dépôt avec un serveur HTTP puis ouvrir :
+
+- `tests/comment-anchors.html` : ancrage, navigation et compatibilité des positions ;
+- `tests/overlay-lifecycle.html` : libellés, lignes réutilisées, animations,
+  commentaires historiques, changements de contexte et nettoyage ;
+- `tests/overlay-performance.html` : mesures instrumentées sur 100, 500 et 1 000
+  commentaires, avec cibles distinctes ou partagées. Le paramètre
+  `?baseline=/ancien-bundle.js` ajoute une comparaison avec un bundle précédent.
+
+Le benchmark envoie des événements de scroll synthétiques sans déplacer la page :
+il mesure le coût des callbacks et les accès DOM après initialisation, pas le coût
+complet de rendu du navigateur pendant un défilement réel.
 
 ### Structure
 

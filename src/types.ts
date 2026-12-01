@@ -89,6 +89,8 @@ declare global {
 }
 
 export type DevverOverlayAPI = {
+  refreshPositions: () => void;
+  destroy: () => void;
   show: (options?: OverlayOptions) => void;
   close: () => void;
   isOpen: () => boolean;

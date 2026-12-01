@@ -55,18 +55,19 @@ export function getViewportSize(): { width: number; height: number } {
   };
 }
 
-/**
- * Get current page URL without hash
- */
-export function getPageUrl(): string {
-  return (globalScope.location?.href.split("#")[0] as string | undefined) ?? "";
+/** Keep hash-router paths while ignoring document fragments and root aliases. */
+export function normalizePageUrl(pageUrl: string): string {
+  try {
+    const url = new URL(pageUrl, globalScope.location?.href);
+    if (!/^#!?\/.+/.test(url.hash)) url.hash = "";
+    return url.toString();
+  } catch {
+    return pageUrl.split("#")[0];
+  }
 }
 
-/**
- * Get current full URL (including hash, for SPA routing)
- */
-export function getFullUrl(): string {
-  return (globalScope.location?.href as string | undefined) ?? "";
+export function getPageUrl(): string {
+  return normalizePageUrl(globalScope.location?.href ?? "");
 }
 
 /**
@@ -84,33 +85,38 @@ export function scrollTo(x: number, y: number): void {
  * Watch for URL changes (works with SPAs using pushState/replaceState)
  */
 export function watchUrlChanges(callback: () => void): () => void {
+  let onChange: (() => void) | undefined = callback;
   // Handle browser back/forward
-  const handlePopState = () => callback();
+  const handlePopState = () => onChange?.();
   globalScope.addEventListener?.("popstate", handlePopState);
 
   // Intercept pushState and replaceState for SPA routers
-  const originalPushState = history.pushState.bind(history);
-  const originalReplaceState = history.replaceState.bind(history);
+  const originalPushState = history.pushState;
+  const originalReplaceState = history.replaceState;
 
-  history.pushState = function (...args) {
-    originalPushState(...args);
-    callback();
+  const pushState: History["pushState"] = function (...args) {
+    originalPushState.apply(history, args);
+    onChange?.();
   };
 
-  history.replaceState = function (...args) {
-    originalReplaceState(...args);
-    callback();
+  const replaceState: History["replaceState"] = function (...args) {
+    originalReplaceState.apply(history, args);
+    onChange?.();
   };
+  history.pushState = pushState;
+  history.replaceState = replaceState;
 
   // Handle hash changes
-  const handleHashChange = () => callback();
+  const handleHashChange = () => onChange?.();
   globalScope.addEventListener?.("hashchange", handleHashChange);
 
   // Return cleanup function
   return () => {
+    onChange = undefined;
     globalScope.removeEventListener?.("popstate", handlePopState);
     globalScope.removeEventListener?.("hashchange", handleHashChange);
-    history.pushState = originalPushState;
-    history.replaceState = originalReplaceState;
+    // A host router may have installed its own wrappers since initialization.
+    if (history.pushState === pushState) history.pushState = originalPushState;
+    if (history.replaceState === replaceState) history.replaceState = originalReplaceState;
   };
 }
