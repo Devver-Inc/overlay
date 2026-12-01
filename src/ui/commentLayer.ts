@@ -18,6 +18,7 @@ export interface PinRenderItem {
  */
 export class CommentLayer {
   private readonly layer: HTMLElement;
+  private readonly pins = new Map<string, HTMLButtonElement>();
   private previewPin: HTMLElement | null = null;
 
   constructor(container: HTMLElement | ShadowRoot) {
@@ -30,18 +31,23 @@ export class CommentLayer {
    * Render all comment pins
    */
   public render(items: PinRenderItem[], onPinClick: PinClickHandler): void {
-    // Keep the preview pin if it exists
-    const existingPreview = this.previewPin;
-
-    this.layer.innerHTML = "";
-    items.forEach((item) => {
-      const pin = this.createPin(item, onPinClick);
-      this.layer.appendChild(pin);
-    });
-
-    // Re-add preview pin if it exists
-    if (existingPreview && this.previewPin) {
-      this.layer.appendChild(existingPreview);
+    const visible = new Set<string>();
+    for (const item of items) {
+      const id = item.comment.id;
+      visible.add(id);
+      let pin = this.pins.get(id);
+      if (!pin) {
+        pin = document.createElement("button");
+        pin.className = "devver-comment-pin";
+        this.layer.insertBefore(pin, this.previewPin);
+        this.pins.set(id, pin);
+      }
+      this.updatePin(pin, item, onPinClick);
+    }
+    for (const [id, pin] of this.pins) {
+      if (visible.has(id)) continue;
+      pin.remove();
+      this.pins.delete(id);
     }
   }
 
@@ -69,22 +75,18 @@ export class CommentLayer {
   }
 
   /**
-   * Create a single pin element
+   * Update a pin in place so scrolling and layout changes preserve focus.
    */
-  private createPin(item: PinRenderItem, onPinClick: PinClickHandler): HTMLElement {
-    const pin = document.createElement("button");
-    pin.className = "devver-comment-pin";
+  private updatePin(pin: HTMLButtonElement, item: PinRenderItem, onPinClick: PinClickHandler): void {
     pin.style.left = `${item.x}px`;
     pin.style.top = `${item.y}px`;
     pin.title = item.comment.text;
     pin.textContent = String(item.index);
     pin.setAttribute("aria-label", `Commentaire ${item.index}: ${item.comment.text.slice(0, 50)}`);
 
-    pin.addEventListener("click", (e) => {
+    pin.onclick = (e) => {
       e.stopPropagation();
       onPinClick(item.comment);
-    });
-
-    return pin;
+    };
   }
 }
