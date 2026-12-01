@@ -1,0 +1,166 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Overlay lifecycle regression</title>
+<h1>Overlay lifecycle regression</h1>
+<pre id="results" role="status">Running...</pre>
+<script type="module">
+import { sleep, waitFor, pins, pinOver, openPreview, commentOn, dto } from './overlay-test-utils.js';
+const out = document.querySelector('#results');
+let checks = 0;
+function assert(value, message) {
+  if (!value) throw new Error(message);
+  out.textContent += `\nPASS ${++checks}: ${message}`;
+}
+let p;
+try {
+  p = await openPreview('<main id="cart"><section data-id="row-a"><button>Order</button></section><button>Cancel</button></main>');
+  let target = p.doc.querySelector('button');
+  await commentOn(p, target);
+  target.textContent = 'Order (1)';
+  await sleep(100);
+  assert(pinOver(p, target), 'A changing label preserves the existing target');
+  p.doc.querySelector('section').dataset.id = 'row-b';
+  await waitFor(() => pins(p).length === 0, 'Recycled row retained the old comment');
+  assert(true, 'Reusing a DOM node for a different row does not reuse its comment');
+  p.doc.querySelector('section').dataset.id = 'row-a';
+  await waitFor(() => pins(p).length === 1, 'Original identity was not restored');
+  assert(pinOver(p, target), 'Restoring the business identity restores its pin');
+  p.close();
+
+  p = await openPreview('<main id="cart"><button>Order</button><button>Cancel</button></main>');
+  await commentOn(p, p.doc.querySelector('button'));
+  p.doc.querySelector('main').innerHTML = '<button>Order</button><button>Order</button>';
+  await waitFor(() => pins(p).length === 0, 'Ambiguous replacement acquired a pin');
+  assert(true, 'Identical replacement candidates remain unanchored');
+  p.doc.querySelector('button').remove();
+  await waitFor(() => pins(p).length === 1, 'Unique remount did not restore its pin');
+  assert(pinOver(p, p.doc.querySelector('button')), 'A unique replacement restores the anchor');
+  p.close();
+
+  p = await openPreview('<main style="height:350px"><button id="order" style="transition:transform 300ms linear">Order</button></main>', { instrument: true });
+  target = p.doc.querySelector('#order');
+  await commentOn(p, target);
+  target.classList.add('slide');
+  await sleep(450);
+  assert(pinOver(p, target), 'A CSS transition tracks 120px of movement with fixed body dimensions');
+  target.classList.remove('slide');
+  await sleep(80);
+  target.style.transition = 'none';
+  await sleep(100);
+  assert(pinOver(p, target), 'An interrupted transition finishes at the correct position');
+  const image = p.doc.createElement('img');
+  image.style.display = 'block';
+  p.doc.querySelector('main').prepend(image);
+  image.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="70"/>');
+  await waitFor(() => image.complete && image.naturalHeight === 70 && pinOver(p, target), 'Image load did not reposition the anchor');
+  assert(true, 'An image load repositions the pin without resizing body');
+  const animation = target.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(80px)' }], { duration: 200, fill: 'forwards' });
+  p.win.DevverOverlay.refreshPositions();
+  await animation.finished;
+  await sleep(70);
+  assert(pinOver(p, target), 'refreshPositions supports programmatic animations');
+  animation.cancel();
+  const blink = target.animate([{ opacity: 1 }, { opacity: .5 }], { duration: 100, iterations: Infinity });
+  p.win.DevverOverlay.refreshPositions();
+  await sleep(200);
+  p.resetMetrics();
+  await sleep(250);
+  assert(p.metrics.frames === 0 && p.metrics.rects === 0 && p.metrics.writes === 0, 'A stable overlay performs no repeated layout work');
+  blink.cancel();
+  const overlayPush = p.win.history.pushState;
+  const hostPush = function (...args) { return overlayPush.apply(this, args); };
+  p.win.history.pushState = hostPush;
+  p.win.DevverOverlay.destroy();
+  assert(p.win.history.pushState === hostPush, 'destroy preserves history wrappers installed later by the host router');
+  p.resetMetrics();
+  p.win.dispatchEvent(new p.win.Event('scroll'));
+  target.textContent = 'After destruction';
+  await sleep(100);
+  assert(!p.doc.querySelector('#devver-overlay-root') && p.metrics.frames === 0 && p.metrics.rects === 0, 'destroy removes the overlay and stops layout tracking');
+  p.close();
+
+  let legacyKey;
+  const legacyId = crypto.randomUUID();
+  const html = '<main><button id="order">Order</button></main>';
+  p = await openPreview(html, { local: true, hash: '/cart', beforeLoad(win) {
+    const base = win.location.href.split('#')[0];
+    legacyKey = `devver-comments:${base}`;
+    const legacy = { id: legacyId, text: 'Historical comment', pageUrl: base, x: 125, y: 32, anchorSelector: '#order', anchorOffsetX: .5, anchorOffsetY: .5, createdAt: new Date().toISOString() };
+    win.localStorage.setItem(legacyKey, JSON.stringify([legacy]));
+    win.localStorage.setItem(`devver-comments:${win.location.href}`, JSON.stringify([legacy]));
+  }});
+  assert(p.win.DevverOverlay.listComments().length === 1 && pins(p).length === 0, 'Historical comments are recovered and deduplicated without guessing their route');
+  p.shadow.querySelector('button[aria-label="Liste des commentaires"]').click();
+  assert(p.shadow.querySelector('.devver-comment-drawer-item').textContent.includes('Page à confirmer'), 'The drawer identifies an uncertain historical route');
+  p.shadow.querySelector('.devver-comment-drawer-item').click();
+  assert(p.win.location.hash === '#/cart' && p.shadow.querySelector('.devver-overlay-body').textContent.includes('Historical comment'), 'An uncertain comment remains readable without leaving the current route');
+  p.shadow.querySelector('[data-devver-bind-route]').click();
+  await waitFor(() => pins(p).length === 1, 'Route binding did not display the pin');
+  assert(pinOver(p, p.doc.querySelector('#order')), 'Explicitly choosing the route restores the historical pin');
+  const url = p.win.location.href;
+  assert(JSON.parse(p.win.localStorage.getItem(legacyKey))[0].pageUrl === url.split('#')[0], 'Route binding preserves the original stored comment');
+  p.close();
+  p = await openPreview(html, { local: true, url });
+  await waitFor(() => pins(p).length === 1, 'Route binding was not persisted');
+  assert(p.win.DevverOverlay.listComments().length === 1, 'The browser route preference survives a reload without duplicates');
+  p.win.history.pushState({}, '', '#/help');
+  await waitFor(() => pins(p).length === 0, 'Bound comment leaked to another route');
+  assert(true, 'A confirmed historical comment stays isolated to its selected route');
+  p.close();
+
+  p = await openPreview('<button id="order">Order</button>', { instrument: true, comments: (win) => [dto(win, 'one', '#order'), dto(win, 'two', '#order')] });
+  await waitFor(() => pins(p).length === 2, 'Shared anchors were not rendered');
+  p.resetMetrics();
+  p.win.dispatchEvent(new p.win.Event('scroll'));
+  await sleep(50);
+  assert(p.metrics.rects === 1 && p.metrics.queries === 0 && p.metrics.writes === 0, 'Shared anchors use one geometry read, no selector lookup and no unchanged pin writes');
+  p.close();
+
+  p = await openPreview('<button id="order">Order</button>', { instrument: true });
+  p.resetMetrics();
+  p.doc.body.append(p.doc.createElement('p'));
+  await sleep(70);
+  assert(p.metrics.frames === 0 && p.metrics.rects === 0, 'An empty overlay does not observe unrelated page mutations');
+  let releaseOld;
+  p.win.fetch = async (url) => {
+    if (String(url).includes('/project-b/')) return new Promise((resolve) => { releaseOld = resolve; });
+    return p.win.Response.json({ data: [dto(p.win, 'project-c-comment', '#order')] });
+  };
+  p.win.DevverOverlay.configureComments({ projectId: 'project-b' });
+  await waitFor(() => releaseOld, 'Project B request did not start');
+  p.win.DevverOverlay.configureComments({ projectId: 'project-c' });
+  assert(pins(p).length === 0, 'Changing project clears the previous context immediately');
+  await waitFor(() => pins(p).length === 1, 'Project C comment did not load');
+  releaseOld(p.win.Response.json({ data: [dto(p.win, 'project-b-comment', '#order')] }));
+  await sleep(70);
+  assert(p.win.DevverOverlay.listComments().map((comment) => comment.id).join() === 'project-c-comment', 'A late response from the previous project cannot replace current comments');
+  p.close();
+
+  p = await openPreview('<button id="order">Order</button>');
+  let releasePost;
+  let savedPosition;
+  p.win.fetch = async (url, request) => {
+    if (request?.method === 'POST') {
+      savedPosition = JSON.parse(request.body).position;
+      return new Promise((resolve) => { releasePost = resolve; });
+    }
+    return p.win.Response.json({ data: [dto(p.win, 'new-context-comment', '#order')] });
+  };
+  p.win.DevverOverlay.enableComments();
+  p.doc.querySelector('#order').dispatchEvent(new p.win.MouseEvent('click', { clientX: 125, clientY: 32, bubbles: true, composed: true, cancelable: true }));
+  p.shadow.querySelector('textarea').value = 'Pending old-context comment';
+  p.shadow.querySelector('form').requestSubmit();
+  await waitFor(() => releasePost, 'Pending save did not start');
+  p.win.DevverOverlay.configureComments({ projectId: 'new-context' });
+  await waitFor(() => pins(p).length === 1, 'New context did not load');
+  releasePost(p.win.Response.json({ ...dto(p.win, 'old-context-save', '#order'), position: savedPosition }));
+  await sleep(70);
+  assert(p.win.DevverOverlay.listComments().map((comment) => comment.id).join() === 'new-context-comment', 'A late save cannot add a comment from a previous project');
+  p.close();
+  out.textContent += `\nAll ${checks} checks passed.`;
+} catch (error) {
+  out.textContent += '\nFAIL ' + error.stack;
+  p?.close();
+  throw error;
+}
+</script>

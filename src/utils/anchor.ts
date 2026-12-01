@@ -7,7 +7,7 @@ import { getScrollPosition } from "../core/globalScope";
 import { isCommentUi } from "./sanitize";
 
 /** Safe data attributes to use for element identification */
-const SAFE_ATTRS = ["data-testid", "data-id", "data-name"];
+const SAFE_ATTRS = ["data-devver-anchor", "data-id", "data-testid", "data-name"];
 const LABEL_GUARD = /\/\*devver-anchor-v1:([a-f0-9]+)\*\/$/;
 
 /**
@@ -108,9 +108,99 @@ function resolveAnchorElement(selector: string): Element | null {
   if (!guard) return getUniqueElement(selector);
 
   const path = selector.slice(0, guard.index);
-  const match = getUniqueElement(path);
-  if (match && getLabelFingerprint(match) === guard[1]) return match;
+  // A positional match alone is insufficient after a remount: two identical
+  // labels must remain ambiguous rather than selecting the first one.
   return findLabeledElement(path, guard[1]);
+}
+
+/** Identity excludes presentation text, but includes keys on virtualized rows. */
+function getIdentity(element: Element): string {
+  const identity: string[][] = [];
+  for (let current: Element | null = element; current; current = current.parentElement) {
+    const values = ["id", ...SAFE_ATTRS, "href"].map((attr) => current!.getAttribute(attr) ?? "");
+    if (values.some(Boolean)) identity.push(values);
+  }
+  return JSON.stringify(identity);
+}
+
+interface ResolvedAnchor {
+  element: Element | null;
+  knownElement?: Element;
+  identity?: string;
+  revision: number;
+}
+
+/** One cache per overlay, shared by comments referencing the same selector. */
+export class AnchorResolver {
+  private readonly anchors = new Map<string, ResolvedAnchor>();
+  private measurements = new WeakMap<Element, DOMRect>();
+  private revision = 0;
+  public readonly targets = new Set<Element>();
+
+  public invalidate(): void {
+    this.revision++;
+  }
+
+  public clear(): void {
+    this.anchors.clear();
+    this.targets.clear();
+    this.beginFrame();
+  }
+
+  public beginFrame(): void {
+    this.measurements = new WeakMap();
+    this.targets.clear();
+  }
+
+  public seed(anchor: AnchorData): void {
+    if (!anchor.anchorSelector || !anchor.element?.isConnected ||
+      anchor.identity !== getIdentity(anchor.element)) return;
+    this.anchors.set(anchor.anchorSelector, {
+      element: anchor.element,
+      knownElement: anchor.element,
+      identity: anchor.identity,
+      revision: this.revision,
+    });
+  }
+
+  public retain(selectors: Set<string>): void {
+    for (const selector of this.anchors.keys()) {
+      if (!selectors.has(selector)) this.anchors.delete(selector);
+    }
+  }
+
+  public resolve(selector: string): Element | null {
+    let cached = this.anchors.get(selector);
+    if (!cached || cached.revision !== this.revision ||
+      (cached.element && !cached.element.isConnected)) {
+      // Reordering and label updates preserve the actual node. A changed row key
+      // must not silently move a comment onto a different business entity.
+      const previous = cached?.element ?? cached?.knownElement;
+      const element = previous?.isConnected && cached?.identity === getIdentity(previous)
+        ? previous
+        : resolveAnchorElement(selector);
+      const identity = element ? getIdentity(element) : undefined;
+      cached = {
+        element: cached?.identity && identity !== cached.identity ? null : element,
+        knownElement: element && (!cached?.identity || identity === cached.identity)
+          ? element : previous?.isConnected ? previous : undefined,
+        identity: cached?.identity ?? identity,
+        revision: this.revision,
+      };
+      this.anchors.set(selector, cached);
+    }
+    if (cached.element) this.targets.add(cached.element);
+    return cached.element;
+  }
+
+  public measure(element: Element): DOMRect {
+    let rect = this.measurements.get(element);
+    if (!rect) {
+      rect = element.getBoundingClientRect();
+      this.measurements.set(element, rect);
+    }
+    return rect;
+  }
 }
 
 /**
@@ -166,6 +256,9 @@ export function generateSelector(element: Element): string | undefined {
  * Contains all information needed to position a comment relative to the page
  */
 export interface AnchorData {
+  /** Runtime-only identity; never sent to the API or localStorage. */
+  element?: Element;
+  identity?: string;
   /** Absolute page X coordinate at time of creation */
   pageX: number;
   /** Absolute page Y coordinate at time of creation */
@@ -210,6 +303,8 @@ export function buildAnchorData(event: MouseEvent): AnchorData {
   const offsetY = clamp01(rect.height ? (event.clientY - rect.top) / rect.height : undefined);
 
   return {
+    element: target,
+    identity: getIdentity(target),
     pageX,
     pageY,
     normX,
@@ -237,10 +332,10 @@ export interface Anchorable {
  * Resolve a pin in document coordinates. A missing target has no position.
  * Coordinate-only comments continue to use their original fallback.
  */
-export function resolveAbsolutePosition(item: Anchorable): { x: number; y: number } | null {
+export function resolveAbsolutePosition(item: Anchorable, resolver?: AnchorResolver): { x: number; y: number } | null {
   if (item.anchorSelector) {
-    const target = resolveAnchorElement(item.anchorSelector);
-    const rect = target?.getBoundingClientRect();
+    const target = resolver ? resolver.resolve(item.anchorSelector) : resolveAnchorElement(item.anchorSelector);
+    const rect = target ? (resolver ? resolver.measure(target) : target.getBoundingClientRect()) : undefined;
     if (!rect?.width || !rect.height) return null;
 
     const scroll = getScrollPosition();

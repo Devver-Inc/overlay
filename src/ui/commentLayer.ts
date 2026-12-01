@@ -19,6 +19,8 @@ export interface PinRenderItem {
 export class CommentLayer {
   private readonly layer: HTMLElement;
   private readonly pins = new Map<string, HTMLButtonElement>();
+  private readonly rendered = new WeakMap<HTMLButtonElement, PinRenderItem>();
+  private onPinClick: PinClickHandler = () => {};
   private previewPin: HTMLElement | null = null;
 
   constructor(container: HTMLElement | ShadowRoot) {
@@ -31,6 +33,7 @@ export class CommentLayer {
    * Render all comment pins
    */
   public render(items: PinRenderItem[], onPinClick: PinClickHandler): void {
+    this.onPinClick = onPinClick;
     const visible = new Set<string>();
     for (const item of items) {
       const id = item.comment.id;
@@ -39,10 +42,15 @@ export class CommentLayer {
       if (!pin) {
         pin = document.createElement("button");
         pin.className = "devver-comment-pin";
+        pin.onclick = (event) => {
+          event.stopPropagation();
+          const item = this.rendered.get(pin!);
+          if (item) this.onPinClick(item.comment);
+        };
         this.layer.insertBefore(pin, this.previewPin);
         this.pins.set(id, pin);
       }
-      this.updatePin(pin, item, onPinClick);
+      this.updatePin(pin, item);
     }
     for (const [id, pin] of this.pins) {
       if (visible.has(id)) continue;
@@ -77,16 +85,15 @@ export class CommentLayer {
   /**
    * Update a pin in place so scrolling and layout changes preserve focus.
    */
-  private updatePin(pin: HTMLButtonElement, item: PinRenderItem, onPinClick: PinClickHandler): void {
-    pin.style.left = `${item.x}px`;
-    pin.style.top = `${item.y}px`;
-    pin.title = item.comment.text;
-    pin.textContent = String(item.index);
-    pin.setAttribute("aria-label", `Commentaire ${item.index}: ${item.comment.text.slice(0, 50)}`);
-
-    pin.onclick = (e) => {
-      e.stopPropagation();
-      onPinClick(item.comment);
-    };
+  private updatePin(pin: HTMLButtonElement, item: PinRenderItem): void {
+    const previous = this.rendered.get(pin);
+    if (previous?.x !== item.x) pin.style.left = `${item.x}px`;
+    if (previous?.y !== item.y) pin.style.top = `${item.y}px`;
+    if (previous?.comment.text !== item.comment.text) pin.title = item.comment.text;
+    if (previous?.index !== item.index) pin.textContent = String(item.index);
+    if (previous?.index !== item.index || previous?.comment.text !== item.comment.text) {
+      pin.setAttribute("aria-label", `Commentaire ${item.index}: ${item.comment.text.slice(0, 50)}`);
+    }
+    this.rendered.set(pin, item);
   }
 }

@@ -8,6 +8,10 @@ import { escapeHtml } from "../utils/sanitize";
 type SelectHandler = (comment: CommentItem) => void;
 type CloseHandler = () => void;
 
+function sameIds(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  return left.size === right.size && [...left].every((id) => right.has(id));
+}
+
 /**
  * Format date to short readable string
  */
@@ -47,6 +51,7 @@ export class CommentDrawer {
   private readonly container: HTMLElement | ShadowRoot;
   private renderedComments: CommentItem[] | null = null;
   private renderedUnavailable: ReadonlySet<string> = new Set();
+  private renderedUncertain: ReadonlySet<string> = new Set();
 
   constructor(container: HTMLElement | ShadowRoot) {
     this.container = container;
@@ -55,16 +60,16 @@ export class CommentDrawer {
   /**
    * Open the drawer with a list of comments
    */
-  public open(comments: CommentItem[], onSelect: SelectHandler, unavailable: ReadonlySet<string> = new Set()): void {
+  public open(comments: CommentItem[], onSelect: SelectHandler, unavailable: ReadonlySet<string> = new Set(), uncertain: ReadonlySet<string> = new Set()): void {
     if (!this.drawer) {
       this.createDrawer();
     }
     if (!this.isOpenState || comments !== this.renderedComments ||
-      unavailable.size !== this.renderedUnavailable.size ||
-      Array.from(unavailable).some((id) => !this.renderedUnavailable.has(id))) {
-      this.renderList(comments, onSelect, unavailable);
+      !sameIds(unavailable, this.renderedUnavailable) || !sameIds(uncertain, this.renderedUncertain)) {
+      this.renderList(comments, onSelect, unavailable, uncertain);
       this.renderedComments = comments;
       this.renderedUnavailable = unavailable;
+      this.renderedUncertain = uncertain;
     }
     this.drawer?.classList.add("devver-comment-drawer-open");
     this.backdrop?.classList.add("devver-comment-drawer-backdrop-visible");
@@ -127,7 +132,7 @@ export class CommentDrawer {
   /**
    * Render the list of comments
    */
-  private renderList(comments: CommentItem[], onSelect: SelectHandler, unavailable: ReadonlySet<string>): void {
+  private renderList(comments: CommentItem[], onSelect: SelectHandler, unavailable: ReadonlySet<string>, uncertain: ReadonlySet<string>): void {
     if (!this.drawer) return;
 
     const count = comments.length;
@@ -150,7 +155,7 @@ export class CommentDrawer {
         const pageLabel = escapeHtml(formatPageLabel(comment.pageUrl));
 
         return `
-          <button class="devver-comment-drawer-item" data-id="${comment.id}">
+          <button class="devver-comment-drawer-item" data-id="${escapeHtml(comment.id)}">
             <span class="devver-comment-drawer-num">${num}</span>
             <div class="devver-comment-drawer-content">
               <div class="devver-comment-drawer-meta">
@@ -160,6 +165,7 @@ export class CommentDrawer {
               <div class="devver-comment-drawer-text">${text}</div>
               ${pageLabel ? `<div style="margin-top:4px;font-size:11px;color:var(--devver-text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${pageLabel}</div>` : ""}
               ${unavailable.has(comment.id) ? '<div class="devver-comment-drawer-text">Ancrage indisponible sur cette page</div>' : ""}
+              ${uncertain.has(comment.id) ? '<div class="devver-comment-drawer-text">Page à confirmer</div>' : ""}
             </div>
           </button>
         `;
