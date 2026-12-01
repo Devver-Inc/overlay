@@ -9,9 +9,16 @@ import type {
   DevverConfig,
   OverlayOptions,
 } from "../types";
-import { CommentService } from "../services/commentService";
+import {
+  CommentApiAuthError,
+  CommentService,
+} from "../services/commentService";
+import {
+  LogtoAuthError,
+  LogtoAuthService,
+} from "../services/logtoAuthService";
 import { getStyles, injectLightDomStyles } from "../style";
-import { Toolbar } from "../ui/toolbar";
+import { Toolbar, type ToolbarButton } from "../ui/toolbar";
 import { CommentLayer, type PinRenderItem } from "../ui/commentLayer";
 import { CommentEditor } from "../ui/commentEditor";
 import { CommentDrawer } from "../ui/commentDrawer";
@@ -41,7 +48,12 @@ const ICONS = {
   comment: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>`,
   list: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>`,
   settings: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>`,
+  login: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path><polyline points="10 17 15 12 10 7"></polyline><line x1="15" y1="12" x2="3" y2="12"></line></svg>`,
+  user: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21a8 8 0 0 0-16 0"></path><circle cx="12" cy="7" r="4"></circle></svg>`,
 };
+
+const DEVVER_LOGO_WHITE_URL = "https://app.devver.app/logo.png";
+const DEVVER_LOGO_BLACK_URL = "https://app.devver.app/favicon.png";
 
 /** Default configuration */
 const DEFAULT_CONFIG: Required<DevverConfig> = {
@@ -49,6 +61,13 @@ const DEFAULT_CONFIG: Required<DevverConfig> = {
   showButton: true,
   authorName: "Anonyme",
 };
+
+const PENDING_COMMENT_FOCUS_KEY = "devver-overlay-pending-comment-focus";
+
+interface PendingCommentFocus {
+  commentId: string;
+  pageUrl: string;
+}
 
 /**
  * Format date to readable string
@@ -66,6 +85,29 @@ function formatDate(dateStr: string): string {
   } catch {
     return dateStr;
   }
+}
+
+function normalizePageUrl(pageUrl: string): string {
+  try {
+    const baseUrl = globalScope.location?.href;
+    const url = baseUrl ? new URL(pageUrl, baseUrl) : new URL(pageUrl);
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return pageUrl.split("#")[0];
+  }
+}
+
+function buildAuthButtonContent(isAuthenticated: boolean): string {
+  const logoUrl = isAuthenticated ? DEVVER_LOGO_BLACK_URL : DEVVER_LOGO_WHITE_URL;
+  const text = isAuthenticated ? "Logout" : "Login";
+
+  return `
+    <span class="devver-toolbar-auth-content">
+      <img class="devver-toolbar-auth-logo" src="${logoUrl}" alt="" aria-hidden="true" />
+      <span class="devver-toolbar-auth-text">${text}</span>
+    </span>
+  `;
 }
 
 /**
@@ -91,6 +133,7 @@ export class DevverOverlay {
 
   // Services
   private readonly commentService: CommentService;
+  private readonly authService: LogtoAuthService;
 
   // UI Components
   private readonly modal: Modal;
@@ -124,6 +167,7 @@ export class DevverOverlay {
     this.injectShadowStyles();
 
     // Initialize services
+    this.authService = new LogtoAuthService();
     this.commentService = new CommentService(this.commentConfig, this.pageUrl);
 
     // Initialize UI components (all render into Shadow DOM)
@@ -138,6 +182,7 @@ export class DevverOverlay {
 
     // Listen for author name changes
     this.settingsPanel.setOnChange((name) => {
+      if (this.authService.isAuthenticated()) return;
       this.authorName = name;
       // Update comment editor if open
       this.commentEditor.updateAuthorName(name);
@@ -244,9 +289,29 @@ export class DevverOverlay {
    * Load comments from service
    */
   private async loadComments(): Promise<void> {
-    this.comments = await this.commentService.fetchComments();
-    this.renderComments();
-    this.updateToolbarBadge();
+    try {
+      this.comments = await this.commentService.fetchComments();
+      this.renderComments();
+      this.updateToolbarBadge();
+      this.focusPendingCommentIfNeeded();
+    } catch (error) {
+      if (error instanceof CommentApiAuthError) {
+        this.comments = [];
+        this.renderComments();
+        this.updateToolbarBadge();
+        this.setToolbarButtons();
+        if (
+          error.code === "access_denied" &&
+          this.requiresAuthenticatedComments() &&
+          this.authService.isAuthenticated()
+        ) {
+          this.showProjectAccessDeniedMessage();
+        }
+        return;
+      }
+
+      console.warn("[DevverOverlay] Unable to load comments", error);
+    }
 
     // Schedule retries for pins that might not have their anchor elements yet
     // This handles cases where DOM content loads asynchronously (SPAs, lazy loading)
@@ -263,7 +328,7 @@ export class DevverOverlay {
     retryDelays.forEach((delay) => {
       setTimeout(() => {
         // Only re-render if we still have comments and we're on the same page
-        if (this.comments.length > 0 && getPageUrl() === this.pageUrl) {
+        if (this.getCurrentPageComments().length > 0 && getPageUrl() === this.pageUrl) {
           this.renderComments();
         }
       }, delay);
@@ -288,8 +353,17 @@ export class DevverOverlay {
    */
   private createToolbar(): Toolbar {
     const toolbar = new Toolbar(this.shadowRoot);
+    this.setToolbarButtons(toolbar);
+    return toolbar;
+  }
 
-    toolbar.setButtons([
+  /**
+   * Set toolbar buttons according to current auth configuration.
+   */
+  private setToolbarButtons(toolbar = this.toolbar): void {
+    if (!toolbar) return;
+
+    const buttons: ToolbarButton[] = [
       {
         id: "comment",
         icon: ICONS.comment,
@@ -309,9 +383,24 @@ export class DevverOverlay {
         label: "Paramètres",
         onClick: () => this.toggleSettings(),
       },
-    ]);
+    ];
 
-    return toolbar;
+    if (this.authService.isConfigured()) {
+      const isAuthenticated = this.authService.isAuthenticated();
+      buttons.push({
+        id: "auth",
+        icon: buildAuthButtonContent(isAuthenticated),
+        label: isAuthenticated ? "Logout Devver" : "Login Devver",
+        className: "devver-toolbar-btn-auth",
+        onClick: () => {
+          void this.toggleAuth();
+        },
+      });
+    }
+
+    toolbar.setButtons(buttons);
+    this.updateToolbarState();
+    this.updateToolbarBadge();
   }
 
   /**
@@ -321,6 +410,7 @@ export class DevverOverlay {
     this.toolbar?.setActive("comment", this.commentMode);
     this.toolbar?.setActive("list", this.commentDrawer.isOpen());
     this.toolbar?.setActive("settings", this.settingsPanel.isOpen());
+    this.toolbar?.setActive("auth", this.authService.isAuthenticated());
 
     // Shift toolbar when any drawer is open
     const drawerOpen = this.commentDrawer.isOpen() || this.settingsPanel.isOpen();
@@ -357,8 +447,9 @@ export class DevverOverlay {
    */
   private renderComments(): void {
     const scroll = getScrollPosition();
+    const pageComments = this.getCurrentPageComments();
 
-    const pins: PinRenderItem[] = this.comments.map((comment, index) => {
+    const pins: PinRenderItem[] = pageComments.map((comment, index) => {
       const pos = resolveAbsolutePosition(comment);
       return {
         comment,
@@ -399,6 +490,11 @@ export class DevverOverlay {
       this.configureComments(config);
     }
 
+    if (this.requiresAuthenticatedComments() && !this.authService.isAuthenticated()) {
+      this.requestSignIn();
+      return;
+    }
+
     // Close other panels first
     this.settingsPanel.close();
     this.commentDrawer.close();
@@ -437,8 +533,56 @@ export class DevverOverlay {
    */
   public configureComments(config: CommentApiConfig): void {
     this.commentConfig = { ...this.commentConfig, ...config };
-    this.commentService.updateConfig(this.commentConfig);
-    void this.loadComments();
+    this.authService.configure(
+      this.commentConfig.logto,
+      this.commentConfig.baseUrl,
+      this.getAuthOrganizationId(),
+    );
+    this.commentService.updateConfig(this.buildCommentServiceConfig());
+    this.setToolbarButtons();
+    void this.initializeConfiguredComments();
+  }
+
+  private buildCommentServiceConfig(): CommentApiConfig {
+    const requiresAuth = this.requiresAuthenticatedComments();
+    const authenticatedEmail = this.getAuthenticatedCommentEmail();
+    const authTokenProvider =
+      this.commentConfig.authTokenProvider ??
+      (this.authService.isConfigured()
+        ? () =>
+            this.authService.getAccessToken(
+              this.commentConfig.baseUrl,
+              this.getAuthOrganizationId(),
+            )
+        : undefined);
+
+    return {
+      ...this.commentConfig,
+      authTokenProvider,
+      requiresAuth,
+      guestEmail: this.commentConfig.guestEmail ?? authenticatedEmail,
+    };
+  }
+
+  private async initializeConfiguredComments(): Promise<void> {
+    try {
+      const handledCallback = await this.authService.handleRedirectCallbackIfNeeded();
+      if (this.authService.isAuthenticated()) {
+        this.applyAuthenticatedAuthorName();
+        this.commentService.updateConfig(this.buildCommentServiceConfig());
+      } else {
+        this.clearAuthenticatedAuthorName();
+      }
+
+      if (handledCallback) {
+        this.setToolbarButtons();
+      }
+    } catch (error) {
+      console.warn("[DevverOverlay] Logto callback failed", error);
+      this.showAuthMessage("Connexion impossible", "La connexion Logto n'a pas pu être finalisée.");
+    }
+
+    await this.loadComments();
   }
 
   /**
@@ -452,7 +596,182 @@ export class DevverOverlay {
    * Set author name for new comments
    */
   public setAuthorName(name: string): void {
+    if (this.authService.isAuthenticated()) return;
     this.authorName = name;
+  }
+
+  public async signIn(): Promise<void> {
+    await this.authService.signIn();
+    this.applyAuthenticatedAuthorName();
+    this.commentService.updateConfig(this.buildCommentServiceConfig());
+    this.setToolbarButtons();
+    await this.loadComments();
+  }
+
+  public async signOut(): Promise<void> {
+    await this.authService.signOut();
+    this.clearAuthenticatedAuthorName();
+    this.commentService.updateConfig(this.buildCommentServiceConfig());
+    this.setToolbarButtons();
+    await this.loadComments();
+  }
+
+  public isAuthenticated(): boolean {
+    return this.authService.isAuthenticated();
+  }
+
+  private async toggleAuth(): Promise<void> {
+    try {
+      if (this.authService.isAuthenticated()) {
+        await this.signOut();
+        return;
+      }
+
+      await this.signIn();
+    } catch (error) {
+      this.showSignInError(error);
+    }
+  }
+
+  private requiresAuthenticatedComments(): boolean {
+    return (
+      this.commentConfig.mode === "api" &&
+      this.commentConfig.overlayAccessControl?.commentPermission === "team_only"
+    );
+  }
+
+  private getAuthOrganizationId(): string | undefined {
+    return this.requiresAuthenticatedComments()
+      ? this.commentConfig.organizationId
+      : undefined;
+  }
+
+  private getAuthenticatedCommentEmail(): string | undefined {
+    if (
+      this.commentConfig.mode !== "api" ||
+      this.commentConfig.overlayAccessControl?.commentPermission !== "email_required" ||
+      !this.authService.isAuthenticated()
+    ) {
+      return undefined;
+    }
+
+    return this.authService.getUserEmail() ?? undefined;
+  }
+
+  private requiresGuestEmailField(): boolean {
+    return (
+      this.commentConfig.overlayAccessControl?.commentPermission === "email_required" &&
+      !this.commentConfig.guestEmail &&
+      !this.getAuthenticatedCommentEmail()
+    );
+  }
+
+  private applyAuthenticatedAuthorName(): void {
+    if (!this.authService.isAuthenticated()) {
+      this.clearAuthenticatedAuthorName();
+      return;
+    }
+
+    const displayName =
+      this.authService.getUserDisplayName() ??
+      this.authService.getUserEmail() ??
+      "Utilisateur Devver";
+    this.authorName = displayName;
+    this.settingsPanel.setAuthorLock(displayName);
+    this.commentEditor.updateAuthorName(displayName);
+  }
+
+  private clearAuthenticatedAuthorName(): void {
+    this.settingsPanel.clearAuthorLock();
+    this.authorName = this.settingsPanel.getAuthorName() || this.config.authorName;
+    this.commentEditor.updateAuthorName(this.authorName);
+  }
+
+  private showAuthMessage(title: string, message: string): void {
+    this.modal.show({
+      title,
+      content: `<p>${escapeHtml(message)}</p>`,
+      closeOnClickOutside: true,
+      showBackdrop: true,
+    });
+  }
+
+  private showOrganizationAccessDeniedMessage(): void {
+    this.showAuthMessage(
+      "Accès organisation refusé",
+      "Vous n'êtes pas dans l'organisation Devver associée à ce projet. Demandez à un administrateur de l'organisation de vous ajouter, puis réessayez.",
+    );
+  }
+
+  private showProjectAccessDeniedMessage(): void {
+    this.showAuthMessage(
+      "Accès projet refusé",
+      "Vous êtes connecté à Devver, mais votre compte n'est pas associé à ce projet. Demandez à un administrateur du projet de vous ajouter à l'équipe.",
+    );
+  }
+
+  private showSignInError(error: unknown): void {
+    if (error instanceof LogtoAuthError) {
+      switch (error.code) {
+        case "organization_access_denied":
+          this.showOrganizationAccessDeniedMessage();
+          return;
+        case "token_unavailable":
+          this.showAuthMessage(
+            "Connexion incomplète",
+            "Devver n'a pas pu récupérer le token d'accès pour ce projet. Vérifiez que votre compte a accès à l'organisation Devver associée.",
+          );
+          return;
+        case "popup_blocked":
+          this.showAuthMessage(
+            "Popup bloqué",
+            "Votre navigateur a bloqué la fenêtre de connexion Devver. Autorisez les popups pour cette page, puis réessayez.",
+          );
+          return;
+        case "popup_closed":
+          this.showAuthMessage(
+            "Connexion annulée",
+            "La fenêtre de connexion Devver a été fermée avant la fin de l'authentification.",
+          );
+          return;
+        case "timeout":
+          this.showAuthMessage(
+            "Connexion expirée",
+            "La connexion Devver a pris trop de temps. Réessayez depuis le bouton Login.",
+          );
+          return;
+        case "not_configured":
+          this.showAuthMessage(
+            "Connexion indisponible",
+            "La configuration Logto est manquante pour cet overlay.",
+          );
+          return;
+        default:
+          this.showAuthMessage(
+            "Connexion impossible",
+            "La connexion Devver n'a pas pu être finalisée.",
+          );
+          return;
+      }
+    }
+
+    console.warn("[DevverOverlay] Sign-in failed", error);
+    this.showAuthMessage(
+      "Connexion impossible",
+      "La connexion Devver n'a pas pu être finalisée.",
+    );
+  }
+
+  private requestSignIn(): void {
+    if (!this.authService.isConfigured()) {
+      this.showAuthMessage(
+        "Connexion indisponible",
+        "La configuration Logto est manquante pour cet overlay.",
+      );
+      return;
+    }
+
+    void this.signIn().catch((error) => this.showSignInError(error));
   }
 
   // ============================================
@@ -495,7 +814,7 @@ export class DevverOverlay {
     const anchor = buildAnchorData(e);
 
     // Show preview pin immediately
-    const previewIndex = this.comments.length + 1;
+    const previewIndex = this.getCurrentPageComments().length + 1;
     this.commentLayer.showPreviewPin(e.clientX, e.clientY, previewIndex);
 
     // Disable comment mode (cursor returns to normal, backdrop disappears)
@@ -544,14 +863,18 @@ export class DevverOverlay {
    * Open the comment editor at a specific position
    */
   private openCommentEditor(clientX: number, clientY: number, anchor: AnchorData): void {
+    const requireEmail = this.requiresGuestEmailField();
+
     this.commentEditor.open({
       x: clientX,
       y: clientY,
       authorName: this.authorName,
-      onSubmit: async (text) => {
+      lockAuthor: this.authService.isAuthenticated(),
+      requireEmail,
+      onSubmit: async (text, guestEmail) => {
         // Remove preview pin (will be replaced by real pin after save)
         this.commentLayer.removePreviewPin();
-        await this.saveComment(text, anchor);
+        await this.saveComment(text, anchor, guestEmail);
       },
       onCancel: () => {
         // Remove preview pin on cancel
@@ -567,28 +890,54 @@ export class DevverOverlay {
   /**
    * Save a new comment
    */
-  private async saveComment(text: string, anchor: AnchorData): Promise<void> {
-    const comment = await this.commentService.createComment({
-      text,
-      x: anchor.pageX,
-      y: anchor.pageY,
-      pageUrl: this.pageUrl,
-      normX: anchor.normX,
-      normY: anchor.normY,
-      anchorSelector: anchor.anchorSelector,
-      anchorOffsetX: anchor.anchorOffsetX,
-      anchorOffsetY: anchor.anchorOffsetY,
-    }, this.authorName);
+  private async saveComment(text: string, anchor: AnchorData, guestEmail?: string): Promise<void> {
+    try {
+      const resolvedGuestEmail =
+        guestEmail ?? this.commentConfig.guestEmail ?? this.getAuthenticatedCommentEmail();
+      const comment = await this.commentService.createComment({
+        text,
+        x: anchor.pageX,
+        y: anchor.pageY,
+        pageUrl: this.pageUrl,
+        normX: anchor.normX,
+        normY: anchor.normY,
+        anchorSelector: anchor.anchorSelector,
+        anchorOffsetX: anchor.anchorOffsetX,
+        anchorOffsetY: anchor.anchorOffsetY,
+      }, this.authorName, resolvedGuestEmail);
 
-    this.comments = [...this.comments, comment];
-    this.scheduleRender();
-    this.updateToolbarBadge();
+      this.comments = [...this.comments, comment];
+      this.scheduleRender();
+      this.updateToolbarBadge();
+    } catch (error) {
+      if (error instanceof CommentApiAuthError) {
+        if (error.code === "access_denied" && this.requiresAuthenticatedComments()) {
+          this.showProjectAccessDeniedMessage();
+        } else {
+          this.showAuthMessage(
+            error.code === "access_denied" ? "Accès refusé" : "Connexion requise",
+            error.code === "access_denied"
+              ? "Votre compte n'a pas accès aux commentaires de ce projet."
+              : "Connectez-vous à Devver pour publier un commentaire.",
+          );
+        }
+        if (error.code === "auth_required") this.requestSignIn();
+        return;
+      }
+
+      throw error;
+    }
   }
 
   /**
    * Focus on a specific comment (scroll to it and show modal)
    */
   private focusComment(comment: CommentItem): void {
+    if (comment.pageUrl && !this.isCommentOnCurrentPage(comment)) {
+      this.navigateToCommentPage(comment);
+      return;
+    }
+
     const pos = resolveAbsolutePosition(comment);
     const scroll = getScrollPosition();
 
@@ -641,6 +990,77 @@ export class DevverOverlay {
     });
   }
 
+  private getCurrentPageComments(): CommentItem[] {
+    return this.comments.filter((comment) => this.isCommentOnCurrentPage(comment));
+  }
+
+  private isCommentOnCurrentPage(comment: CommentItem): boolean {
+    return Boolean(
+      comment.pageUrl &&
+        normalizePageUrl(comment.pageUrl) === normalizePageUrl(this.pageUrl),
+    );
+  }
+
+  private navigateToCommentPage(comment: CommentItem): void {
+    this.savePendingCommentFocus(comment);
+    if (globalScope.location) {
+      globalScope.location.href = comment.pageUrl;
+    }
+  }
+
+  private getPendingCommentFocusKey(): string {
+    return `${PENDING_COMMENT_FOCUS_KEY}:${this.commentConfig.projectId ?? "local"}`;
+  }
+
+  private savePendingCommentFocus(comment: CommentItem): void {
+    try {
+      sessionStorage.setItem(
+        this.getPendingCommentFocusKey(),
+        JSON.stringify({
+          commentId: comment.id,
+          pageUrl: comment.pageUrl,
+        } satisfies PendingCommentFocus),
+      );
+    } catch {
+      // sessionStorage may be unavailable in restricted browser contexts.
+    }
+  }
+
+  private readPendingCommentFocus(): PendingCommentFocus | null {
+    try {
+      const raw = sessionStorage.getItem(this.getPendingCommentFocusKey());
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<PendingCommentFocus>;
+      if (!parsed.commentId || !parsed.pageUrl) return null;
+      return {
+        commentId: parsed.commentId,
+        pageUrl: parsed.pageUrl,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private clearPendingCommentFocus(): void {
+    try {
+      sessionStorage.removeItem(this.getPendingCommentFocusKey());
+    } catch {
+      // sessionStorage may be unavailable in restricted browser contexts.
+    }
+  }
+
+  private focusPendingCommentIfNeeded(): void {
+    const pending = this.readPendingCommentFocus();
+    if (!pending) return;
+    if (normalizePageUrl(pending.pageUrl) !== normalizePageUrl(this.pageUrl)) return;
+
+    const comment = this.comments.find((item) => item.id === pending.commentId);
+    if (!comment || !this.isCommentOnCurrentPage(comment)) return;
+
+    this.clearPendingCommentFocus();
+    setTimeout(() => this.focusComment(comment), 250);
+  }
+
   // ============================================
   // DRAWER
   // ============================================
@@ -652,6 +1072,11 @@ export class DevverOverlay {
     if (this.commentDrawer.isOpen()) {
       this.commentDrawer.close();
     } else {
+      if (this.requiresAuthenticatedComments() && !this.authService.isAuthenticated()) {
+        this.requestSignIn();
+        return;
+      }
+
       // Close other panels first
       this.disableComments();
       this.settingsPanel.close();

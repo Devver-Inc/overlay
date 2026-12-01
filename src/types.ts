@@ -12,6 +12,31 @@ export interface OverlayOptions {
   showBackdrop?: boolean;
 }
 
+export interface OverlayAccessControl {
+  commentPermission: "email_required" | "team_only";
+}
+
+export interface LogtoAuthConfig {
+  endpoint?: string;
+  appId?: string;
+  authPortalUrl?: string;
+  redirectUri?: string;
+  postLogoutRedirectUri?: string;
+  apiResource?: string;
+  scopes?: string[];
+  resources?: string[];
+}
+
+export interface DevverScriptConfig {
+  projectId: string;
+  organizationId: string;
+  repo?: string;
+  branch?: string;
+  apiBaseUrl?: string;
+  logto?: LogtoAuthConfig;
+  overlayAccessControl?: OverlayAccessControl;
+}
+
 export interface CommentAuthorConfig {
   /** Default author name for comments */
   authorName?: string;
@@ -39,7 +64,15 @@ export interface CommentApiConfig {
   mode?: "local" | "api";
   baseUrl?: string;
   projectId?: string;
+  organizationId?: string;
   authToken?: string;
+  authTokenProvider?: () => Promise<string | undefined>;
+  requiresAuth?: boolean;
+  repo?: string;
+  branch?: string;
+  guestEmail?: string;
+  logto?: LogtoAuthConfig;
+  overlayAccessControl?: OverlayAccessControl;
 }
 
 export interface DevverConfig {
@@ -47,6 +80,12 @@ export interface DevverConfig {
   showButton?: boolean;
   /** Default author name for comments */
   authorName?: string;
+}
+
+declare global {
+  interface Window {
+    __DEVVER__?: DevverScriptConfig;
+  }
 }
 
 export type DevverOverlayAPI = {
@@ -58,4 +97,7 @@ export type DevverOverlayAPI = {
   configureComments: (config: CommentApiConfig) => void;
   listComments: () => CommentItem[];
   setAuthorName: (name: string) => void;
+  signIn: () => Promise<void>;
+  signOut: () => Promise<void>;
+  isAuthenticated: () => boolean;
 };
