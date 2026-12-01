@@ -34,7 +34,7 @@ import {
   globalScope,
   getScrollPosition,
   getPageUrl,
-  normalizePageUrl,
+  getFullUrl,
   scrollTo,
   watchUrlChanges,
 } from "./globalScope";
@@ -87,6 +87,17 @@ function formatDate(dateStr: string): string {
   }
 }
 
+function normalizePageUrl(pageUrl: string): string {
+  try {
+    const baseUrl = globalScope.location?.href;
+    const url = baseUrl ? new URL(pageUrl, baseUrl) : new URL(pageUrl);
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return pageUrl.split("#")[0];
+  }
+}
+
 function buildAuthButtonContent(isAuthenticated: boolean): string {
   const logoUrl = isAuthenticated ? DEVVER_LOGO_BLACK_URL : DEVVER_LOGO_WHITE_URL;
   const text = isAuthenticated ? "Logout" : "Login";
@@ -111,10 +122,9 @@ export class DevverOverlay {
   // State
   private commentMode = false;
   private comments: CommentItem[] = [];
-  private unavailableAnchors = new Set<string>();
   private renderScheduled = false;
-  private commentLoadId = 0;
   private pageUrl: string;
+  private currentFullUrl: string;
   private authorName: string;
 
   // Shadow DOM
@@ -141,6 +151,7 @@ export class DevverOverlay {
   constructor(config: DevverConfig = {}) {
     this.config = { ...DEFAULT_CONFIG, ...config };
     this.pageUrl = getPageUrl();
+    this.currentFullUrl = getFullUrl();
 
     // Create Shadow DOM container
     this.shadowHost = document.createElement("div");
@@ -238,20 +249,8 @@ export class DevverOverlay {
     document.addEventListener("keydown", this.handleEscape);
 
     // Scroll and resize handlers for pin repositioning
-    globalScope.addEventListener?.("scroll", this.handleScroll, { passive: true, capture: true });
+    globalScope.addEventListener?.("scroll", this.handleScroll, { passive: true });
     globalScope.addEventListener?.("resize", this.handleResize, { passive: true });
-
-    // Host apps can mount, replace or move elements after navigation has settled.
-    // The observer does not cross the overlay's shadow boundary.
-    new MutationObserver(() => this.scheduleRender()).observe(document.body, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      characterData: true,
-    });
-    if (typeof ResizeObserver !== "undefined") {
-      new ResizeObserver(() => this.scheduleRender()).observe(document.body);
-    }
 
     // Watch for URL changes (SPA support)
     watchUrlChanges(() => this.handleUrlChange());
@@ -264,9 +263,13 @@ export class DevverOverlay {
    * Handle URL changes (for SPAs with routers)
    */
   private handleUrlChange(): void {
-    const pageUrl = getPageUrl();
-    if (pageUrl === this.pageUrl) return;
-    this.pageUrl = pageUrl;
+    const newFullUrl = getFullUrl();
+
+    // Only reload if URL actually changed
+    if (newFullUrl === this.currentFullUrl) return;
+
+    this.currentFullUrl = newFullUrl;
+    this.pageUrl = getPageUrl();
 
     // Close any open UI
     this.disableComments();
@@ -279,7 +282,6 @@ export class DevverOverlay {
     this.commentService.updatePageUrl(this.pageUrl);
 
     // Reload comments for the new page
-    this.scheduleRender();
     void this.loadComments();
   }
 
@@ -287,16 +289,12 @@ export class DevverOverlay {
    * Load comments from service
    */
   private async loadComments(): Promise<void> {
-    const loadId = ++this.commentLoadId;
     try {
-      const comments = await this.commentService.fetchComments();
-      if (loadId !== this.commentLoadId) return;
-      this.comments = comments;
+      this.comments = await this.commentService.fetchComments();
       this.renderComments();
       this.updateToolbarBadge();
       this.focusPendingCommentIfNeeded();
     } catch (error) {
-      if (loadId !== this.commentLoadId) return;
       if (error instanceof CommentApiAuthError) {
         this.comments = [];
         this.renderComments();
@@ -314,6 +312,27 @@ export class DevverOverlay {
 
       console.warn("[DevverOverlay] Unable to load comments", error);
     }
+
+    // Schedule retries for pins that might not have their anchor elements yet
+    // This handles cases where DOM content loads asynchronously (SPAs, lazy loading)
+    this.schedulePositionRetries();
+  }
+
+  /**
+   * Schedule multiple retries to reposition pins
+   * Useful when DOM elements load asynchronously
+   */
+  private schedulePositionRetries(): void {
+    const retryDelays = [100, 300, 600, 1000, 2000];
+
+    retryDelays.forEach((delay) => {
+      setTimeout(() => {
+        // Only re-render if we still have comments and we're on the same page
+        if (this.getCurrentPageComments().length > 0 && getPageUrl() === this.pageUrl) {
+          this.renderComments();
+        }
+      }, delay);
+    });
   }
 
   /**
@@ -430,28 +449,21 @@ export class DevverOverlay {
     const scroll = getScrollPosition();
     const pageComments = this.getCurrentPageComments();
 
-    const pins: PinRenderItem[] = [];
-    const unavailable = new Set<string>();
-    pageComments.forEach((comment, index) => {
+    const pins: PinRenderItem[] = pageComments.map((comment, index) => {
       const pos = resolveAbsolutePosition(comment);
-      if (!pos) {
-        unavailable.add(comment.id);
-        return;
-      }
-      pins.push({
+      return {
         comment,
         x: pos.x - scroll.x,
         y: pos.y - scroll.y,
         index: index + 1,
-      });
+      };
     });
 
-    this.unavailableAnchors = unavailable;
     this.commentLayer.render(pins, (comment) => this.focusComment(comment));
 
     // Update drawer if open
     if (this.commentDrawer.isOpen()) {
-      this.commentDrawer.open(this.comments, (c) => this.focusComment(c), unavailable);
+      this.commentDrawer.open(this.comments, (c) => this.focusComment(c));
     }
   }
 
@@ -927,12 +939,9 @@ export class DevverOverlay {
     }
 
     const pos = resolveAbsolutePosition(comment);
-    if (!pos) {
-      this.showCommentModal(comment);
-      return;
-    }
-
     const scroll = getScrollPosition();
+
+    // Calculate viewport position
     const viewportX = pos.x - scroll.x;
     const viewportY = pos.y - scroll.y;
 
@@ -943,23 +952,18 @@ export class DevverOverlay {
 
       // Show modal after scroll completes
       setTimeout(() => {
-        if (comment.pageUrl && !this.isCommentOnCurrentPage(comment)) return;
-        const position = resolveAbsolutePosition(comment);
         const newScroll = getScrollPosition();
-        this.showCommentModal(comment, position && {
-          x: position.x - newScroll.x,
-          y: position.y - newScroll.y,
-        });
+        this.showCommentModal(comment, pos.x - newScroll.x, pos.y - newScroll.y);
       }, 350);
     } else {
-      this.showCommentModal(comment, { x: viewportX, y: viewportY });
+      this.showCommentModal(comment, viewportX, viewportY);
     }
   }
 
   /**
    * Show the comment detail modal
    */
-  private showCommentModal(comment: CommentItem, anchor: { x: number; y: number } | null = null): void {
+  private showCommentModal(comment: CommentItem, anchorX: number, anchorY: number): void {
     // Find comment index
     const index = this.comments.findIndex((c) => c.id === comment.id) + 1;
     const author = comment.author || "Anonyme";
@@ -973,7 +977,6 @@ export class DevverOverlay {
           <span style="color: var(--devver-text-muted); font-size: 12px;">${escapeHtml(date)}</span>
         </div>
         <p style="margin: 0; white-space: pre-wrap;">${escapeHtml(comment.text)}</p>
-        ${anchor ? "" : '<p style="margin-top:8px;">Ancrage indisponible sur cette page</p>'}
       </div>
     `;
 
@@ -982,8 +985,8 @@ export class DevverOverlay {
       content,
       closeOnClickOutside: true,
       showBackdrop: false,
-      anchorX: anchor?.x,
-      anchorY: anchor?.y,
+      anchorX,
+      anchorY,
     });
   }
 
@@ -1055,9 +1058,7 @@ export class DevverOverlay {
     if (!comment || !this.isCommentOnCurrentPage(comment)) return;
 
     this.clearPendingCommentFocus();
-    setTimeout(() => {
-      if (this.isCommentOnCurrentPage(comment)) this.focusComment(comment);
-    }, 250);
+    setTimeout(() => this.focusComment(comment), 250);
   }
 
   // ============================================
@@ -1079,7 +1080,7 @@ export class DevverOverlay {
       // Close other panels first
       this.disableComments();
       this.settingsPanel.close();
-      this.commentDrawer.open(this.comments, (comment) => this.focusComment(comment), this.unavailableAnchors);
+      this.commentDrawer.open(this.comments, (comment) => this.focusComment(comment));
     }
     this.updateToolbarState();
   }

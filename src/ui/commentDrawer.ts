@@ -30,7 +30,7 @@ function formatPageLabel(pageUrl: string): string {
 
   try {
     const url = new URL(pageUrl, window.location.href);
-    return `${url.pathname}${url.search}${url.hash}` || url.hostname;
+    return `${url.pathname}${url.search}` || url.hostname;
   } catch {
     return pageUrl;
   }
@@ -45,8 +45,6 @@ export class CommentDrawer {
   private isOpenState = false;
   private onCloseCallback: CloseHandler | null = null;
   private readonly container: HTMLElement | ShadowRoot;
-  private renderedComments: CommentItem[] | null = null;
-  private renderedUnavailable: ReadonlySet<string> = new Set();
 
   constructor(container: HTMLElement | ShadowRoot) {
     this.container = container;
@@ -55,17 +53,11 @@ export class CommentDrawer {
   /**
    * Open the drawer with a list of comments
    */
-  public open(comments: CommentItem[], onSelect: SelectHandler, unavailable: ReadonlySet<string> = new Set()): void {
+  public open(comments: CommentItem[], onSelect: SelectHandler): void {
     if (!this.drawer) {
       this.createDrawer();
     }
-    if (!this.isOpenState || comments !== this.renderedComments ||
-      unavailable.size !== this.renderedUnavailable.size ||
-      Array.from(unavailable).some((id) => !this.renderedUnavailable.has(id))) {
-      this.renderList(comments, onSelect, unavailable);
-      this.renderedComments = comments;
-      this.renderedUnavailable = unavailable;
-    }
+    this.renderList(comments, onSelect);
     this.drawer?.classList.add("devver-comment-drawer-open");
     this.backdrop?.classList.add("devver-comment-drawer-backdrop-visible");
     this.isOpenState = true;
@@ -127,7 +119,7 @@ export class CommentDrawer {
   /**
    * Render the list of comments
    */
-  private renderList(comments: CommentItem[], onSelect: SelectHandler, unavailable: ReadonlySet<string>): void {
+  private renderList(comments: CommentItem[], onSelect: SelectHandler): void {
     if (!this.drawer) return;
 
     const count = comments.length;
@@ -159,7 +151,6 @@ export class CommentDrawer {
               </div>
               <div class="devver-comment-drawer-text">${text}</div>
               ${pageLabel ? `<div style="margin-top:4px;font-size:11px;color:var(--devver-text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${pageLabel}</div>` : ""}
-              ${unavailable.has(comment.id) ? '<div class="devver-comment-drawer-text">Ancrage indisponible sur cette page</div>' : ""}
             </div>
           </button>
         `;

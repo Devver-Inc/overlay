@@ -8,7 +8,6 @@ import { isCommentUi } from "./sanitize";
 
 /** Safe data attributes to use for element identification */
 const SAFE_ATTRS = ["data-testid", "data-id", "data-name"];
-const LABEL_GUARD = /\/\*devver-anchor-v1:([a-f0-9]+)\*\/$/;
 
 /**
  * Escape a string for use in CSS selectors
@@ -43,26 +42,31 @@ function isUniqueSelectorFor(selector: string, element: Element): boolean {
 /**
  * Find a stable selector for an element when one is globally unique.
  */
-function getIdentitySelectors(element: Element): string[] {
-  const selectors = element.id ? [`#${escapeCss(element.id)}`] : [];
+function getStableSelector(element: HTMLElement): string | undefined {
+  if (element.id) {
+    const selector = `#${escapeCss(element.id)}`;
+    if (isUniqueSelectorFor(selector, element)) return selector;
+  }
+
   for (const attr of SAFE_ATTRS) {
     const val = element.getAttribute(attr);
-    if (val) selectors.push(`[${attr}="${escapeCss(val)}"]`);
-  }
-  return selectors;
-}
+    if (!val) continue;
 
-function getStableSelector(element: Element): string | undefined {
+    const selector = `[${attr}="${escapeCss(val)}"]`;
+    if (isUniqueSelectorFor(selector, element)) return selector;
+  }
+
   if (element === document.documentElement) return "html";
   if (element === document.body) return "body";
-  return getIdentitySelectors(element).find((selector) => isUniqueSelectorFor(selector, element));
+
+  return undefined;
 }
 
 /**
  * Build the element segment of a structural selector.
  */
-function getStructuralSegment(element: Element): string {
-  const tag = element.localName;
+function getStructuralSegment(element: HTMLElement): string {
+  const tag = element.tagName.toLowerCase();
   const parent = element.parentElement;
 
   if (!parent) return tag;
@@ -74,43 +78,6 @@ function getStructuralSegment(element: Element): string {
   if (siblings.length <= 1) return tag;
 
   return `${tag}:nth-of-type(${siblings.indexOf(element) + 1})`;
-}
-
-function getLabelFingerprint(element: Element): string | undefined {
-  const label = (element.getAttribute("aria-label") ?? element.textContent ?? "")
-    .trim().replace(/\s+/g, " ").slice(0, 160);
-  if (!label) return undefined;
-
-  let hash = 2166136261;
-  for (let index = 0; index < label.length; index++) {
-    hash = Math.imul(hash ^ label.charCodeAt(index), 16777619);
-  }
-  return (hash >>> 0).toString(16);
-}
-
-function findLabeledElement(selector: string, fingerprint: string): Element | null {
-  const [scope, ...segments] = selector.split(" > ");
-  const tag = segments.at(-1)?.split(":")[0];
-  const root = getUniqueElement(scope);
-  if (!root || !tag || !/^[a-zA-Z0-9_-]+$/.test(tag)) return null;
-
-  let match: Element | null = null;
-  for (const candidate of root.getElementsByTagName(tag)) {
-    if (getLabelFingerprint(candidate) !== fingerprint) continue;
-    if (match) return null;
-    match = candidate;
-  }
-  return match;
-}
-
-function resolveAnchorElement(selector: string): Element | null {
-  const guard = LABEL_GUARD.exec(selector);
-  if (!guard) return getUniqueElement(selector);
-
-  const path = selector.slice(0, guard.index);
-  const match = getUniqueElement(path);
-  if (match && getLabelFingerprint(match) === guard[1]) return match;
-  return findLabeledElement(path, guard[1]);
 }
 
 /**
@@ -126,31 +93,15 @@ export function clamp01(value: number | undefined): number | undefined {
  * Prioritizes unique IDs/data attributes, including on ancestors, then falls
  * back to a full structural path. A non-unique selector is never returned.
  */
-export function generateSelector(element: Element): string | undefined {
+export function generateSelector(element: HTMLElement): string | undefined {
   const parts: string[] = [];
-  const identities = getIdentitySelectors(element);
-  let current: Element | null = element;
+  let current: HTMLElement | null = element;
 
   while (current) {
     const stableSelector = getStableSelector(current);
     if (stableSelector) {
-      if (current === element) return stableSelector;
-
-      const scopedIdentity = identities
-        .map((identity) => `${stableSelector} ${identity}`)
-        .find((selector) => isUniqueSelectorFor(selector, element));
-      if (scopedIdentity) return scopedIdentity;
-
-      const path = [stableSelector, ...parts].join(" > ");
-      if (isUniqueSelectorFor(path, element)) {
-        const fingerprint = getLabelFingerprint(element);
-        if (fingerprint && findLabeledElement(path, fingerprint) === element) {
-          // A CSS comment carries the optional guard through the existing API
-          // field while keeping the selector valid for older overlays.
-          return `${path}/*devver-anchor-v1:${fingerprint}*/`;
-        }
-        return path;
-      }
+      const selector = [stableSelector, ...parts].join(" > ");
+      if (isUniqueSelectorFor(selector, element)) return selector;
     }
 
     parts.unshift(getStructuralSegment(current));
@@ -196,8 +147,7 @@ export function buildAnchorData(event: MouseEvent): AnchorData {
   const normY = doc.scrollHeight ? pageY / doc.scrollHeight : undefined;
 
   // Try to find anchor element at click position
-  const hit = document.elementFromPoint(event.clientX, event.clientY);
-  const target = hit?.closest("button, a[href], label, [role='button']") ?? hit;
+  const target = document.elementFromPoint(event.clientX, event.clientY) as HTMLElement | null;
 
   if (!target || isCommentUi(target)) {
     return { pageX, pageY, normX, normY };
@@ -234,25 +184,66 @@ export interface Anchorable {
 }
 
 /**
- * Resolve a pin in document coordinates. A missing target has no position.
- * Coordinate-only comments continue to use their original fallback.
+ * Resolve absolute X position for an anchored item
+ * Priority: anchor element > normalized position > stored position
  */
-export function resolveAbsolutePosition(item: Anchorable): { x: number; y: number } | null {
-  if (item.anchorSelector) {
-    const target = resolveAnchorElement(item.anchorSelector);
-    const rect = target?.getBoundingClientRect();
-    if (!rect?.width || !rect.height) return null;
+export function resolveAbsoluteX(item: Anchorable, docWidth: number): number {
+  const scroll = getScrollPosition();
 
-    const scroll = getScrollPosition();
-    return {
-      x: rect.left + rect.width * (clamp01(item.anchorOffsetX) ?? 0.5) + scroll.x,
-      y: rect.top + rect.height * (clamp01(item.anchorOffsetY) ?? 0.5) + scroll.y,
-    };
+  // Try anchor element first (most accurate)
+  if (item.anchorSelector && item.anchorOffsetX !== undefined) {
+    const el = getUniqueElement(item.anchorSelector);
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width) {
+        return rect.left + rect.width * item.anchorOffsetX + scroll.x;
+      }
+    }
   }
 
+  // Fallback to normalized position
+  if (item.normX !== undefined && docWidth) {
+    return item.normX * docWidth;
+  }
+
+  // Last resort: stored position
+  return item.x;
+}
+
+/**
+ * Resolve absolute Y position for an anchored item
+ * Priority: anchor element > normalized position > stored position
+ */
+export function resolveAbsoluteY(item: Anchorable, docHeight: number): number {
+  const scroll = getScrollPosition();
+
+  // Try anchor element first (most accurate)
+  if (item.anchorSelector && item.anchorOffsetY !== undefined) {
+    const el = getUniqueElement(item.anchorSelector);
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      if (rect.height) {
+        return rect.top + rect.height * item.anchorOffsetY + scroll.y;
+      }
+    }
+  }
+
+  // Fallback to normalized position
+  if (item.normY !== undefined && docHeight) {
+    return item.normY * docHeight;
+  }
+
+  // Last resort: stored position
+  return item.y;
+}
+
+/**
+ * Get absolute position for an anchored item
+ */
+export function resolveAbsolutePosition(item: Anchorable): { x: number; y: number } {
   const doc = document.documentElement;
   return {
-    x: item.normX !== undefined && doc.scrollWidth ? item.normX * doc.scrollWidth : item.x,
-    y: item.normY !== undefined && doc.scrollHeight ? item.normY * doc.scrollHeight : item.y,
+    x: resolveAbsoluteX(item, doc.scrollWidth),
+    y: resolveAbsoluteY(item, doc.scrollHeight),
   };
 }
