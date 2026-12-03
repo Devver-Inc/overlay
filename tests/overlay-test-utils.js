@@ -1,5 +1,8 @@
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const defaultBundle = new URL('../public/devver-overlay.iife.js', import.meta.url);
+defaultBundle.searchParams.set('test-run', crypto.randomUUID());
+
 export async function waitFor(condition, message) {
   const end = performance.now() + 4000;
   while (!condition()) {
@@ -56,7 +59,7 @@ export async function openPreview(html, options = {}) {
       try { callback(time); } finally { metrics.durations.push(win.performance.now() - start); }
     });
   }
-  const bundle = options.bundle ?? new URL("../public/devver-overlay.iife.js", location.href).href;
+  const bundle = options.bundle ?? defaultBundle.href;
   await new Promise((resolve, reject) => {
     const script = doc.createElement("script");
     script.onload = resolve;

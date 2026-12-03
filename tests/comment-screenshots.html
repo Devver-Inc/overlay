@@ -1,0 +1,523 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Page screenshot regression</title>
+<h1>Page screenshot regression</h1>
+<pre id="results" role="status">Running...</pre>
+<script type="module">
+import { openPreview, sleep, waitFor, pins } from './overlay-test-utils.js';
+const out = document.querySelector('#results');
+let checks = 0;
+let p;
+function assert(value, message) {
+  if (!value) throw new Error(message);
+  out.textContent += `\nPASS ${++checks}: ${message}`;
+}
+const html = `<style>html,body{margin:0!important;height:1400px!important;overflow:auto!important;background:#fff!important}
+#target{position:absolute;left:20px;top:15px}#red,#blue,#pattern{position:absolute;width:240px;height:120px}
+#red{left:40px;top:160px;background:rgb(224,16,32)}#blue{left:280px;top:160px;background:rgb(16,32,224)}
+#pattern{left:40px;top:320px;background:repeating-linear-gradient(90deg,#000 0 4px,#fff 4px 8px)}</style>
+<button id="target" data-devver-anchor="target">Annoter cette page</button><div id="red"></div><div id="blue"></div><div id="pattern"></div>`;
+let nativeCalls = 0;
+const bundle = new URL('../public/devver-overlay.iife.js', location.href);
+bundle.searchParams.set('test-run', crypto.randomUUID());
+async function preview(options = {}) {
+  const beforeLoad = options.beforeLoad;
+  return openPreview(html, { bundle: bundle.href, ...options, beforeLoad(win) {
+    Object.defineProperty(win, 'devicePixelRatio', { value: 1, configurable: true });
+    if (!win.navigator.mediaDevices) Object.defineProperty(win.navigator, 'mediaDevices', { value: {}, configurable: true });
+    win.navigator.mediaDevices.getDisplayMedia = () => { nativeCalls++; throw new Error('Another screen must never be captured'); };
+    beforeLoad?.(win);
+  }});
+}
+function openEditor(preview) {
+  preview.win.DevverOverlay.enableComments();
+  const rect = preview.doc.querySelector('#target').getBoundingClientRect();
+  preview.doc.querySelector('#target').dispatchEvent(new preview.win.MouseEvent('click', {
+    clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2, bubbles: true, composed: true, cancelable: true,
+  }));
+  preview.shadow.querySelector('textarea').value = 'Page capture comment';
+}
+function drag(preview, element, start, end, pointerType = 'mouse') {
+  for (const [type, point] of [['pointerdown', start], ['pointermove', end], ['pointerup', end]]) {
+    element.dispatchEvent(new preview.win.PointerEvent(type, { clientX: point.x, clientY: point.y, pointerId: 1, pointerType, isPrimary: true, button: 0, bubbles: true }));
+  }
+}
+function select(preview, region, pointerType = 'mouse') {
+  const surface = preview.shadow.querySelector('.devver-page-selection');
+  drag(preview, surface, { x: region.x, y: region.y }, { x: region.x + region.width, y: region.y + region.height }, pointerType);
+  surface.querySelector('[data-selection="use"]').click();
+}
+async function capture(preview, region, pointerType) {
+  preview.shadow.querySelector('[data-capture="take"]').click();
+  select(preview, region, pointerType);
+  await waitFor(() => preview.shadow.querySelector('.devver-capture-review canvas'), 'Page render did not open a preview');
+  return preview.shadow.querySelector('.devver-capture-review canvas');
+}
+async function accept(preview) {
+  await acceptImage(preview);
+  await waitFor(() => !preview.shadow.querySelector('.devver-capture-review') && !preview.shadow.querySelector('.devver-capture-thumbnail').hidden && !preview.shadow.querySelector('button[type="submit"]').disabled, 'Capture was not validated');
+  await waitFor(() => [...preview.shadow.querySelectorAll('.devver-capture-thumbnail canvas')].every(canvas => canvas.dataset.previewState === 'ready'), 'Image previews did not finish drawing');
+}
+async function acceptImage(preview) {
+  const review = preview.shadow.querySelector('.devver-capture-review');
+  preview.shadow.querySelector('[data-action="use"]').click();
+  await waitFor(() => !review.isConnected, 'Image review did not finish');
+}
+function blurDrag(preview, fractions) {
+  const canvas = preview.shadow.querySelector('.devver-capture-review canvas');
+  const rect = canvas.getBoundingClientRect();
+  drag(preview, canvas, { x: rect.left + rect.width * fractions.x, y: rect.top + rect.height * fractions.y },
+    { x: rect.left + rect.width * (fractions.x + fractions.width), y: rect.top + rect.height * (fractions.y + fractions.height) });
+}
+function importFile(preview, file) {
+  const transfer = new preview.win.DataTransfer();
+  for (const image of Array.isArray(file) ? file : [file]) transfer.items.add(image);
+  const input = preview.shadow.querySelector('[data-capture="file"]');
+  input.files = transfer.files;
+  input.dispatchEvent(new preview.win.Event('change', { bubbles: true }));
+}
+async function imageFile(preview) {
+  const image = preview.doc.createElement('canvas'); image.width = 3200; image.height = 200;
+  const context = image.getContext('2d');
+  context.fillStyle = 'rgb(224,16,32)'; context.fillRect(0, 0, 1600, 200);
+  context.fillStyle = 'rgb(16,32,224)'; context.fillRect(1600, 0, 1600, 200);
+  const blob = await new Promise(resolve => image.toBlob(resolve, 'image/png'));
+  return new preview.win.File([blob], 'image-test.png', { type: 'image/png' });
+}
+function pixel(canvas, x, y) { return canvas.getContext('2d').getImageData(x, y, 1, 1).data; }
+function isRed(value) { return Math.abs(value[0] - 224) < 3 && Math.abs(value[1] - 16) < 3 && Math.abs(value[2] - 32) < 3; }
+async function publish(preview) {
+  preview.shadow.querySelector('form').requestSubmit();
+  await waitFor(() => !preview.shadow.querySelector('.devver-comment-editor'), 'Editor did not finish saving');
+  await waitFor(() => pins(preview).length > 0, 'Comment did not render');
+  return preview.comments.at(-1);
+}
+const scope = project => JSON.stringify(['api', 'https://example.invalid/api', project, null, null]);
+async function stored(preview, id, update) {
+  return new Promise((resolve, reject) => {
+    const request = preview.win.indexedDB.open('devver-overlay-screenshots', 1);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const database = request.result;
+      const tx = database.transaction('captures', update ? 'readwrite' : 'readonly');
+      const store = tx.objectStore('captures');
+      const read = store.get([scope('overlay-tests'), id]);
+      read.onsuccess = () => { if (update && read.result) store.put(update(read.result)); };
+      tx.oncomplete = () => { database.close(); resolve(read.result); };
+      tx.onerror = () => { database.close(); reject(tx.error); };
+    };
+  });
+}
+// Used only with the isolated quota-test database, never the demo's database.
+async function quotaRecords(preview, records = [], reset = false) {
+  return new Promise((resolve, reject) => {
+    const request = preview.win.indexedDB.open('devver-overlay-screenshots', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('captures', { keyPath: 'key' });
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const database = request.result;
+      const tx = database.transaction('captures', 'readwrite');
+      const store = tx.objectStore('captures');
+      if (reset) store.clear();
+      for (const record of records) store.put(record);
+      const read = store.getAll();
+      tx.oncomplete = () => { database.close(); resolve(read.result); };
+      tx.onerror = () => { database.close(); reject(tx.error); };
+    };
+  });
+}
+try {
+  const urls = new Set();
+  let postedBody;
+  p = await preview({ beforeLoad(win) {
+    const fetch = win.fetch;
+    win.fetch = (url, request) => { if (request?.method === 'POST') postedBody = JSON.parse(request.body); return fetch(url, request); };
+    const create = win.URL.createObjectURL.bind(win.URL), revoke = win.URL.revokeObjectURL.bind(win.URL);
+    win.URL.createObjectURL = blob => { const url = create(blob); urls.add(url); return url; };
+    win.URL.revokeObjectURL = url => { urls.delete(url); return revoke(url); };
+  }});
+  openEditor(p);
+  assert(!p.shadow.querySelector('[data-capture]'), 'Screenshot controls remain opt-in');
+  p.win.DevverOverlay.configureScreenshots({ enabled: true }); openEditor(p);
+  assert(p.shadow.querySelector('[data-capture="import"]') && p.shadow.querySelector('input[type="file"]').accept === 'image/png,image/jpeg,image/webp', 'Image import is available separately from capturing the tested page');
+  assert(!p.doc.querySelector('[data-devver-renderer]') && !p.win.__DEVVER_RENDER_PAGE__, 'The page-rendering engine is not loaded before a capture is confirmed');
+  p.shadow.querySelector('[data-capture="take"]').click();
+  const host = p.doc.querySelector('#devver-overlay-root');
+  assert(p.win.getComputedStyle(p.shadow.querySelector('.devver-comment-editor')).display === 'none' && p.win.getComputedStyle(p.shadow.querySelector('.devver-toolbar')).display === 'none' && p.win.getComputedStyle(p.shadow.querySelector('.devver-page-selection')).display !== 'none', 'Selecting a region hides the editor and toolbar while keeping selection controls accessible');
+  select(p, { x: 60, y: 180, width: 200, height: 80 });
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review canvas'), 'Initial page capture did not render');
+  let canvas = p.shadow.querySelector('.devver-capture-review canvas');
+  assert(canvas.width === 200 && canvas.height === 80, 'The screenshot contains exactly the selected part of the viewport');
+  assert(isRed(pixel(canvas, 0, 0)) && isRed(pixel(canvas, 100, 40)) && isRed(pixel(canvas, 199, 79)), 'The region contains only the tested page pixels, without the selection rectangle');
+  assert(!host.hasAttribute('data-devver-selecting') && !p.shadow.querySelector('.devver-page-selection'), 'Finishing capture restores the overlay and removes the selection UI');
+  assert(!p.shadow.querySelector('details') && !p.shadow.querySelector('[data-coordinate]'), 'There is no keyboard-coordinate blur form');
+  assert(!p.shadow.querySelector('[data-action="all"]') && p.shadow.querySelector('[data-action="undo"]').disabled && p.shadow.querySelector('[data-action="redo"]').disabled, 'Blur history uses two initially disabled icon buttons, with no full-image blur control');
+  p.shadow.querySelector('form').requestSubmit(); await sleep(30);
+  assert(p.comments.length === 0, 'An unreviewed capture cannot be submitted');
+  p.shadow.querySelector('[data-action="cancel"]').click(); await sleep(30);
+  assert(p.shadow.querySelector('.devver-capture-thumbnail').hidden && p.shadow.querySelector('textarea').value === 'Page capture comment' && p.shadow.querySelector('[data-capture-status]').textContent === '', 'Cancelling an empty preview keeps the comment with no attachment or misleading status');
+
+  // The actual page contains adjacent red/blue blocks; exercise blur by dragging.
+  canvas = await capture(p, { x: 180, y: 170, width: 200, height: 100 }, 'touch');
+  assert(canvas.width === 200 && pixel(canvas, 190, 50)[2] > 200, 'Touch region selection captures the same page geometry');
+  const blurButton = p.shadow.querySelector('[data-action="blur"]');
+  assert(blurButton.getAttribute('aria-pressed') === 'false' && p.win.getComputedStyle(canvas).cursor === 'default', 'Blur mode is off whenever the review opens');
+  blurDrag(p, { x: 0, y: 0, width: 1, height: 1 });
+  assert(isRed(pixel(canvas, 95, 50)) && p.shadow.querySelector('[data-action="undo"]').disabled, 'Dragging with blur mode off changes no pixels or history');
+  blurButton.click();
+  assert(blurButton.getAttribute('aria-pressed') === 'true' && p.win.getComputedStyle(canvas).cursor === 'crosshair', 'Activating blur mode updates its accessible state and drawing cursor');
+  blurDrag(p, { x: .35, y: .2, width: .3, height: .6 });
+  assert(isRed(pixel(canvas, 70, 20)) && pixel(canvas, 75, 25)[2] > 40 && pixel(canvas, 100, 50)[0] < 210, 'Blur changes the inside pixels while preserving the original pixels outside rounded corners');
+  blurButton.click();
+  const beforeDisabledDrag = [...pixel(canvas, 95, 50)];
+  blurDrag(p, { x: 0, y: 0, width: 1, height: 1 });
+  assert([...pixel(canvas, 95, 50)].every((value, i) => value === beforeDisabledDrag[i]), 'Disabling blur mode prevents additional blur');
+  p.shadow.querySelector('[data-action="undo"]').click();
+  assert(isRed(pixel(canvas, 95, 50)) && !p.shadow.querySelector('[data-action="redo"]').disabled, 'Undo remains available while blur mode is off');
+  p.shadow.querySelector('[data-action="redo"]').click();
+  assert([...pixel(canvas, 95, 50)].every((value, i) => value === beforeDisabledDrag[i]), 'Redo restores the rounded blur while blur mode is off');
+  p.shadow.querySelector('[data-action="undo"]').click();
+  blurButton.click();
+  const bounds = canvas.getBoundingClientRect();
+  canvas.dispatchEvent(new p.win.PointerEvent('pointerdown', { clientX: bounds.left, clientY: bounds.top, pointerId: 2, isPrimary: true, button: 0 }));
+  canvas.dispatchEvent(new p.win.PointerEvent('pointermove', { clientX: bounds.right, clientY: bounds.bottom, pointerId: 2, isPrimary: true, button: 0 }));
+  await sleep(30); blurButton.click();
+  canvas.dispatchEvent(new p.win.PointerEvent('pointerup', { clientX: bounds.right, clientY: bounds.bottom, pointerId: 2, isPrimary: true, button: 0 }));
+  assert(isRed(pixel(canvas, 95, 50)) && p.shadow.querySelector('[data-action="undo"]').disabled, 'Turning blur mode off cancels an unfinished selection without committing it');
+  blurButton.click();
+  blurDrag(p, { x: 0, y: 0, width: 1, height: 1 });
+  const blurred = pixel(canvas, 100, 50);
+  assert(blurred[0] > 30 && blurred[0] < 210 && blurred[2] > 30 && blurred[2] < 210, 'Dragging on the captured image applies strong blur to the stored pixels');
+  p.shadow.querySelector('[data-action="undo"]').click();
+  assert(isRed(pixel(canvas, 95, 50)) && p.shadow.querySelector('[data-action="undo"]').disabled && !p.shadow.querySelector('[data-action="redo"]').disabled, 'Undo restores the previous pixels and enables redo');
+  p.shadow.querySelector('[data-action="redo"]').click();
+  const redone = pixel(canvas, 100, 50);
+  assert(redone[0] > 30 && redone[0] < 210 && redone[2] > 30 && !p.shadow.querySelector('[data-action="undo"]').disabled && p.shadow.querySelector('[data-action="redo"]').disabled, 'Redo restores the blur and updates history availability');
+  p.shadow.querySelector('[data-action="undo"]').click();
+  blurDrag(p, { x: 0, y: 0, width: 1, height: 1 });
+  assert(p.shadow.querySelector('[data-action="redo"]').disabled, 'Adding a blur after undo discards obsolete redo history');
+  await accept(p);
+  p.shadow.querySelector('[data-capture="review"]').click();
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review canvas'), 'Re-review did not open');
+  assert(p.shadow.querySelector('[data-action="blur"]').getAttribute('aria-pressed') === 'false', 'Reopening a validated image resets blur mode to off');
+  p.shadow.querySelector('[data-action="undo"]').click();
+  const reopened = pixel(p.shadow.querySelector('.devver-capture-review canvas'), 100, 50);
+  assert(reopened[0] > 30 && reopened[2] > 30 && reopened[0] < 210 && reopened[2] < 210, 'Reopening a validated capture cannot restore the original unblurred pixels');
+  await accept(p);
+  const comment = await publish(p);
+  assert(Object.keys(postedBody).every(key => ['content', 'position'].includes(key)) && !JSON.stringify(postedBody).includes('data:image'), 'Image bytes are not sent through the comment API');
+  let saved = (await stored(p, comment.id)).images[0];
+  assert(saved.blob.type === 'image/jpeg' && saved.width === 200 && saved.height === 100, 'The cropped, blurred JPEG is associated locally with the comment');
+  const bitmap = await p.win.createImageBitmap(saved.blob);
+  const encoded = p.doc.createElement('canvas'); encoded.width = bitmap.width; encoded.height = bitmap.height;
+  encoded.getContext('2d').drawImage(bitmap, 0, 0); bitmap.close();
+  const savedPixel = pixel(encoded, 100, 50);
+  assert(savedPixel[0] > 30 && savedPixel[2] > 30 && savedPixel[0] < 210 && savedPixel[2] < 210, 'Blur is flattened into the persisted JPEG');
+  pins(p)[0].click();
+  await waitFor(() => p.shadow.querySelector('[data-saved-capture] canvas'), 'Saved image did not open');
+  assert(true, 'The comment displays its attached page capture');
+  p.win.DevverOverlay.configureComments({ projectId: 'other-project' });
+  await waitFor(() => pins(p).length === 1, 'Other project did not load');
+  pins(p)[0].click();
+  await waitFor(() => p.shadow.querySelector('[data-saved-capture]'), 'Other project comment did not open'); await sleep(100);
+  assert(p.shadow.querySelector('[data-saved-capture]').hidden, 'Identical comment IDs in another project cannot read the capture');
+  const url = p.win.location.href;
+  p.close();
+  assert(urls.size === 0, 'Replacing comments and destroying the overlay leave no temporary image URLs');
+
+  p = await preview({ url, comments: () => [comment] });
+  p.win.DevverOverlay.configureScreenshots({ enabled: true }); pins(p)[0].click();
+  await waitFor(() => p.shadow.querySelector('[data-saved-capture] canvas'), 'Reload lost the capture');
+  assert(true, 'The screenshot association survives a reload');
+  p.shadow.querySelector('[data-saved-capture] button').click();
+  await waitFor(() => p.shadow.querySelector('[data-saved-capture]').hidden, 'Delete did not hide the capture');
+  assert(!(await stored(p, comment.id)) && p.win.DevverOverlay.listComments().length === 1, 'Deleting the image preserves its comment');
+  p.close();
+
+  p = await preview(); p.win.DevverOverlay.configureScreenshots({ enabled: true }); openEditor(p);
+  p.shadow.querySelector('[data-capture="take"]').click();
+  p.shadow.querySelector('[data-selection="cancel"]').click(); await sleep(30);
+  assert(!p.shadow.querySelector('.devver-page-selection') && !p.doc.querySelector('[data-devver-renderer]') && !p.shadow.querySelector('button[type="submit"]').disabled, 'Cancelling before selection loads no engine and restores the editor');
+  // Position a page rectangle over the editor/toolbar locations. Their colours
+  // must never appear in the rendered page, even though the selector is visible.
+  p.shadow.querySelector('[data-capture="take"]').click();
+  p.shadow.querySelector('[data-selection="visible"]').click();
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review canvas'), 'Visible viewport did not render');
+  canvas = p.shadow.querySelector('.devver-capture-review canvas');
+  const top = pixel(canvas, 410, 25), bottom = pixel(canvas, 790, 400);
+  assert(canvas.width === 820 && canvas.height === 430 && top[0] > 245 && bottom[0] > 245, 'Full viewport capture excludes selector controls, toolbar and editor');
+  p.shadow.querySelector('[data-action="cancel"]').click(); await sleep(30);
+  p.win.scrollTo(0, 120); await waitFor(() => p.win.scrollY === 120, 'Test page did not scroll');
+  canvas = await capture(p, { x: 60, y: 60, width: 200, height: 80 });
+  assert(isRed(pixel(canvas, 100, 40)) && p.win.scrollY === 120, 'Cropping uses the selected viewport coordinates after scrolling and preserves scroll position');
+  p.shadow.querySelector('[data-action="cancel"]').click(); await sleep(30);
+  p.shadow.querySelector('[data-capture="take"]').click();
+  p.win.history.pushState({}, '', '#/other'); await sleep(30);
+  assert(!p.shadow.querySelector('.devver-page-selection') && !p.shadow.querySelector('.devver-capture-review') && p.doc.querySelector('#devver-overlay-root').style.visibility === '', 'Navigation cancels selection and restores page UI');
+  p.close();
+
+  p = await preview();
+  p.win.DevverOverlay.configureScreenshots({ enabled: true, rendererUrl: '/missing-page-renderer.js' }); openEditor(p);
+  p.shadow.querySelector('[data-capture="take"]').click(); select(p, { x: 60, y: 180, width: 120, height: 80 });
+  await waitFor(() => p.shadow.querySelector('[data-capture-status]').textContent.includes('Impossible'), 'Renderer load failure was not reported');
+  assert(!p.shadow.querySelector('.devver-page-selection') && p.shadow.querySelector('.devver-capture-thumbnail').hidden && p.doc.querySelector('#devver-overlay-root').style.visibility === '', 'Renderer failure restores the editor without attaching a different source');
+  p.win.DevverOverlay.configureScreenshots({ enabled: true }); openEditor(p);
+  await capture(p, { x: 60, y: 180, width: 200, height: 80 }); await accept(p);
+  const originalOpen = p.win.indexedDB.open;
+  p.win.indexedDB.open = () => { throw new p.win.DOMException('Unavailable', 'QuotaExceededError'); };
+  await publish(p);
+  assert(p.comments.length === 1 && p.shadow.querySelector('.devver-overlay-body').textContent.includes('n’ont pas pu être enregistrées'), 'Storage failure preserves the published comment and reports the missing images');
+  p.win.indexedDB.open = originalOpen; p.close();
+
+  p = await preview(); p.win.DevverOverlay.configureScreenshots({ enabled: true }); openEditor(p);
+  canvas = await capture(p, { x: 40, y: 320, width: 240, height: 80 });
+  p.shadow.querySelector('[data-action="blur"]').click();
+  blurDrag(p, { x: 0, y: 0, width: 1, height: 1 });
+  const softened = canvas.getContext('2d').getImageData(80, 20, 80, 30).data;
+  const brightness = [...softened].filter((_, index) => index % 4 === 0);
+  assert(Math.max(...brightness) - Math.min(...brightness) < 10, 'Strong blur removes the contrast of fine page detail');
+  await accept(p); const expiring = await publish(p);
+  await stored(p, expiring.id, record => ({ ...record, createdAt: Date.now() - 31 * 86400000 }));
+  pins(p)[0].click(); await waitFor(() => p.shadow.querySelector('[data-saved-capture]'), 'Expired comment did not open'); await sleep(100);
+  assert(p.shadow.querySelector('[data-saved-capture]').hidden && !(await stored(p, expiring.id)), 'Expired screenshots are deleted on access');
+  p.close();
+
+  p = await preview(); p.win.DevverOverlay.configureScreenshots({ enabled: true }); openEditor(p);
+  const fileInput = p.shadow.querySelector('[data-capture="file"]');
+  const originalClick = fileInput.click.bind(fileInput); let pickerOpened = false;
+  fileInput.click = () => { pickerOpened = true; };
+  p.shadow.querySelector('[data-capture="import"]').click(); fileInput.click = originalClick;
+  assert(pickerOpened, 'The import button opens the file picker');
+  importFile(p, new p.win.File(['<svg/>'], 'unsupported.svg', { type: 'image/svg+xml' }));
+  await waitFor(() => p.shadow.querySelector('[data-capture-status]').textContent.includes('PNG'), 'Unsupported image type was not rejected');
+  assert(!p.shadow.querySelector('.devver-capture-review') && p.shadow.querySelector('.devver-capture-thumbnail').hidden, 'Unsupported imports open no preview and attach no image');
+  importFile(p, new p.win.File([new Uint8Array(10 * 1024 * 1024 + 1)], 'too-large.png', { type: 'image/png' }));
+  await waitFor(() => p.shadow.querySelector('[data-capture-status]').textContent.includes('10 Mo'), 'Oversized import was not rejected');
+  assert(!p.shadow.querySelector('button[type="submit"]').disabled, 'An oversized import is rejected and leaves the editor usable');
+  importFile(p, new p.win.File(['invalid'], 'broken.png', { type: 'image/png' }));
+  await waitFor(() => p.shadow.querySelector('[data-capture-status]').textContent.includes('Impossible de lire'), 'Corrupt import was not rejected');
+  assert(p.shadow.querySelector('.devver-capture-thumbnail').hidden, 'Corrupt image bytes cannot be attached');
+  const file = await imageFile(p); importFile(p, file);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review canvas'), 'Imported image did not open for review');
+  canvas = p.shadow.querySelector('.devver-capture-review canvas');
+  assert(canvas.width === 1600 && canvas.height === 100 && isRed(pixel(canvas, 0, 50)) && pixel(canvas, 1599, 50)[2] > 220, 'Imported pixels are resized proportionally and reviewed without capturing the page');
+  assert(!p.doc.querySelector('[data-devver-renderer]') && p.shadow.querySelector('[data-action="blur"]').getAttribute('aria-pressed') === 'false', 'Import loads no page renderer and starts with blur mode off');
+  p.shadow.querySelector('form').requestSubmit(); await sleep(30);
+  assert(p.comments.length === 0, 'An imported image must be reviewed before its comment can be submitted');
+  p.shadow.querySelector('[data-action="blur"]').click();
+  blurDrag(p, { x: .45, y: 0, width: .1, height: 1 });
+  await accept(p);
+  importFile(p, file);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review'), 'The same file could not be imported again');
+  p.shadow.querySelector('[data-action="cancel"]').click();
+  await waitFor(() => !p.shadow.querySelector('button[type="submit"]').disabled, 'Import cancellation did not release the editor');
+  assert(!p.shadow.querySelector('.devver-capture-thumbnail').hidden && p.shadow.querySelector('.devver-capture-thumbnail canvas').width > 0 && p.shadow.querySelector('textarea').value === 'Page capture comment', 'Cancelling another import keeps the validated image and comment draft');
+  const kept = p.shadow.querySelector('.devver-capture-thumbnail canvas');
+  importFile(p, new p.win.File(['text'], 'invalid.txt', { type: 'text/plain' }));
+  await waitFor(() => p.shadow.querySelector('[data-capture-status]').textContent.includes('PNG'), 'Invalid replacement was not rejected');
+  assert(p.shadow.querySelector('.devver-capture-thumbnail canvas') === kept && fileInput.value === '', 'A rejected import preserves the previous image and resets the file input');
+  const imported = await publish(p); const importedSaved = (await stored(p, imported.id)).images[0];
+  const importedBitmap = await p.win.createImageBitmap(importedSaved.blob);
+  const importedCanvas = p.doc.createElement('canvas'); importedCanvas.width = importedBitmap.width; importedCanvas.height = importedBitmap.height;
+  importedCanvas.getContext('2d').drawImage(importedBitmap, 0, 0); importedBitmap.close();
+  const importedBlur = pixel(importedCanvas, 800, 50);
+  assert(importedSaved.blob.type === 'image/jpeg' && importedSaved.width === 1600 && importedBlur[0] > 30 && importedBlur[0] < 210 && importedBlur[2] > 30, 'The imported image is encoded with its blur and associated locally with the published comment');
+  await stored(p, imported.id, record => ({ ...record.images[0], key: record.key, createdAt: record.createdAt }));
+  pins(p)[0].click();
+  await waitFor(() => p.shadow.querySelector('[data-saved-capture] canvas'), 'The original single-image storage format was not readable');
+  assert(p.shadow.querySelector('[data-saved-capture] [data-image-id]').dataset.imageId === 'legacy', 'Single-image records from the previous prototype remain readable');
+  p.shadow.querySelector('[data-saved-capture] button').click();
+  await waitFor(() => p.shadow.querySelector('[data-saved-capture]').hidden, 'The legacy image could not be deleted');
+  assert(!(await stored(p, imported.id)), 'Legacy image deletion removes only its attachment record');
+  p.close();
+
+  const galleryUrls = new Set();
+  p = await preview({ beforeLoad(win) {
+    const create = win.URL.createObjectURL.bind(win.URL), revoke = win.URL.revokeObjectURL.bind(win.URL);
+    win.URL.createObjectURL = blob => { const url = create(blob); galleryUrls.add(url); return url; };
+    win.URL.revokeObjectURL = url => { galleryUrls.delete(url); return revoke(url); };
+  }});
+  p.win.DevverOverlay.configureScreenshots({ enabled: true }); openEditor(p);
+  const items = () => [...p.shadow.querySelectorAll('.devver-capture-thumbnail [data-image-id]')];
+  await capture(p, { x: 60, y: 180, width: 120, height: 80 }); await accept(p);
+  const firstCanvas = items()[0].querySelector('canvas');
+  const batchFile = await imageFile(p); importFile(p, [batchFile, batchFile]);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review h2')?.textContent.includes('1 sur 2'), 'Batch import did not show the first image');
+  assert(p.shadow.querySelector('[data-capture="file"]').multiple && p.shadow.querySelector('button[type="submit"]').disabled, 'Multi-file import keeps publishing disabled during review');
+  await acceptImage(p);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review h2')?.textContent.includes('2 sur 2'), 'Batch import did not advance to the second image');
+  assert(items().length === 2 && p.shadow.querySelector('button[type="submit"]').disabled, 'Validating a batch image appends it without replacing the capture or releasing publishing early');
+  await accept(p);
+  assert(items().length === 3 && new Set(items().map(item => item.dataset.imageId)).size === 3 && items()[0].querySelector('canvas') === firstCanvas, 'Captures and imported files share one ordered gallery with distinct IDs and stable unchanged thumbnails');
+  const middleId = items()[1].dataset.imageId;
+  const lastCanvas = items()[2].querySelector('canvas');
+  const middleCanvas = items()[1].querySelector('canvas');
+  items()[1].querySelector('[data-capture="review"]').click();
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review canvas'), 'The selected gallery image did not open');
+  p.shadow.querySelector('[data-action="blur"]').click();
+  blurDrag(p, { x: .45, y: 0, width: .1, height: 1 }); await accept(p);
+  assert(items().length === 3 && items()[1].dataset.imageId === middleId && items()[1].querySelector('canvas') !== middleCanvas && items()[0].querySelector('canvas') === firstCanvas && items()[2].querySelector('canvas') === lastCanvas && middleCanvas.width === 0, 'Review replaces only the selected image, retaining its position and ID and releasing its previous thumbnail');
+  const removedId = items()[0].dataset.imageId;
+  items()[0].querySelector('[data-capture="remove"]').click();
+  assert(items().length === 2 && items()[0].dataset.imageId === middleId && firstCanvas.width === 0 && p.shadow.querySelector('[data-capture-status]').textContent === '2 images jointes au commentaire.', 'Removing a draft image keeps the others, updates the total and releases only its preview surface');
+  await capture(p, { x: 300, y: 180, width: 120, height: 80 }); await accept(p);
+  assert(items().length === 3 && items().every(item => item.dataset.imageId !== removedId), 'A further page capture appends without restoring a removed image');
+  importFile(p, [batchFile, batchFile, batchFile]);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review'), 'The cancellable batch did not open');
+  await acceptImage(p);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review h2')?.textContent.includes('2 sur 3'), 'The cancellable batch did not advance');
+  p.shadow.querySelector('[data-action="cancel"]').click();
+  await waitFor(() => !p.shadow.querySelector('button[type="submit"]').disabled, 'Cancelling a batch did not release the editor');
+  assert(items().length === 4 && !p.shadow.querySelector('.devver-capture-review') && p.shadow.querySelector('[data-capture-status]').textContent === '4 images jointes au commentaire.', 'Cancelling a batch stops remaining files and reports the total images kept in the draft');
+  importFile(p, [new p.win.File(['bad'], 'invalid.txt', { type: 'text/plain' }), batchFile]);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review h2')?.textContent.includes('2 sur 2'), 'A bad batch file blocked the next valid file');
+  await accept(p);
+  assert(items().length === 5 && p.shadow.querySelector('[data-capture-status]').textContent.includes('PNG'), 'A bad file is reported while the next valid file can still be added');
+  items()[1].querySelector('[data-capture="review"]').click();
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review'), 'The unchanged image review did not open');
+  p.shadow.querySelector('[data-action="cancel"]').click();
+  await waitFor(() => !p.shadow.querySelector('button[type="submit"]').disabled, 'Cancelling an unchanged review did not release the editor');
+  assert(items().length === 5 && p.shadow.querySelector('[data-capture-count]').textContent === '5/10 images' && p.shadow.querySelector('[data-capture-status]').textContent === '5 images jointes au commentaire.', 'Cancelling review with five attachments reports the existing gallery instead of saying no image was added');
+  p.shadow.querySelector('[data-capture="take"]').click();
+  p.shadow.querySelector('[data-selection="cancel"]').click();
+  await waitFor(() => !p.shadow.querySelector('button[type="submit"]').disabled, 'Cancelling a new selection did not release the editor');
+  assert(items().length === 5 && p.shadow.querySelector('[data-capture-status]').textContent === '5 images jointes au commentaire.', 'Cancelling another capture keeps the existing attachment total accurate');
+  const galleryIds = items().map(item => item.dataset.imageId);
+  const galleryComment = await publish(p);
+  const galleryRecord = await stored(p, galleryComment.id);
+  assert(galleryRecord.images.length === 5 && galleryRecord.images.every((image, i) => image.id === galleryIds[i]), 'Publishing atomically persists the complete gallery in its draft order');
+  const blurredAttachment = await p.win.createImageBitmap(galleryRecord.images[0].blob);
+  const galleryCanvas = p.doc.createElement('canvas'); galleryCanvas.width = blurredAttachment.width; galleryCanvas.height = blurredAttachment.height;
+  galleryCanvas.getContext('2d').drawImage(blurredAttachment, 0, 0); blurredAttachment.close();
+  assert(pixel(galleryCanvas, 800, 50)[0] > 30 && pixel(galleryCanvas, 800, 50)[0] < 210, 'The selected attachment retains its blur after the other images are added and removed');
+  pins(p)[0].click();
+  await waitFor(() => p.shadow.querySelectorAll('[data-saved-capture] canvas').length === 5, 'The comment did not display its complete gallery');
+  assert(true, 'All attachments are displayed in the saved comment');
+  const surfaces = [...p.shadow.querySelectorAll('.devver-screenshot-preview canvas')];
+  const galleryUrl = p.win.location.href;
+  p.close();
+  assert(galleryUrls.size === 0 && surfaces.every(canvas => canvas.width === 0 && canvas.height === 0), 'Destroy releases all preview surfaces and leaves no temporary image URLs');
+
+  p = await preview({ url: galleryUrl, comments: () => [galleryComment] });
+  p.win.DevverOverlay.configureScreenshots({ enabled: true }); pins(p)[0].click();
+  await waitFor(() => p.shadow.querySelectorAll('[data-saved-capture] canvas').length === 5, 'Reload lost some gallery attachments');
+  assert([...p.shadow.querySelectorAll('[data-saved-capture] [data-image-id]')].every((item, i) => item.dataset.imageId === galleryIds[i]), 'Reload restores all gallery attachments in their saved order');
+  p.shadow.querySelectorAll('[data-saved-capture] button')[1].click();
+  await waitFor(() => p.shadow.querySelectorAll('[data-saved-capture] canvas').length === 4, 'Deleting one saved image did not finish');
+  let remaining = await stored(p, galleryComment.id);
+  assert(remaining.images.length === 4 && !remaining.images.some(image => image.id === galleryIds[1]) && remaining.images[0].id === galleryIds[0], 'Deleting a saved image preserves the other attachments and their order');
+  const deletes = [...p.shadow.querySelectorAll('[data-saved-capture] button')].slice(0, 2);
+  deletes.forEach(button => button.click());
+  await waitFor(() => p.shadow.querySelectorAll('[data-saved-capture] canvas').length === 2, 'Concurrent image deletions did not finish');
+  remaining = await stored(p, galleryComment.id);
+  assert(remaining.images.length === 2 && remaining.images[0].id === galleryIds[3] && remaining.images[1].id === galleryIds[4], 'Concurrent deletions are serialized without resurrecting images or losing other attachments');
+  [...p.shadow.querySelectorAll('[data-saved-capture] button')].forEach(button => button.click());
+  await waitFor(() => p.shadow.querySelector('[data-saved-capture]').hidden, 'Removing the last images did not hide the gallery');
+  assert(!(await stored(p, galleryComment.id)) && p.win.DevverOverlay.listComments().length === 1, 'Removing all gallery images deletes the attachment record and retains the comment');
+  p.close();
+
+  p = await preview(); p.win.DevverOverlay.configureScreenshots({ enabled: true }); openEditor(p);
+  const limitFile = await imageFile(p);
+  importFile(p, Array(11).fill(limitFile)); await sleep(30);
+  assert(!p.shadow.querySelector('.devver-capture-review') && p.shadow.querySelector('[data-capture-status]').textContent.includes('10') && !p.shadow.querySelector('button[type="submit"]').disabled, 'A batch exceeding the remaining capacity is rejected before review without attaching part of it');
+  importFile(p, Array(10).fill(limitFile));
+  for (let index = 0; index < 10; index++) {
+    await waitFor(() => p.shadow.querySelector('.devver-capture-review h2')?.textContent.includes(`${index + 1} sur 10`), 'Capacity batch did not advance');
+    await acceptImage(p);
+  }
+  await waitFor(() => !p.shadow.querySelector('button[type="submit"]').disabled, 'Finishing the capacity batch did not release publishing');
+  assert(items().length === 10 && p.shadow.querySelector('[data-capture-count]').textContent === '10/10 images' && p.shadow.querySelector('[data-capture="take"]').disabled && p.shadow.querySelector('[data-capture="import"]').disabled && !items()[0].querySelector('[data-capture="review"]').disabled, 'At capacity, adding is disabled while review, removal and publishing remain available');
+  items()[4].querySelector('[data-capture="remove"]').click();
+  assert(items().length === 9 && !p.shadow.querySelector('[data-capture="take"]').disabled && !p.shadow.querySelector('[data-capture="import"]').disabled, 'Removing an image releases one slot immediately');
+  importFile(p, [limitFile, limitFile]); await sleep(30);
+  assert(items().length === 9 && !p.shadow.querySelector('.devver-capture-review') && p.shadow.querySelector('[data-capture-status]').textContent.includes('encore ajouter 1'), 'Batch validation uses remaining slots without altering existing attachments');
+  p.close();
+
+  p = await preview(); p.win.DevverOverlay.configureScreenshots({ enabled: true }); openEditor(p);
+  const staleInput = p.shadow.querySelector('[data-capture="file"]');
+  const staleFile = await imageFile(p);
+  importFile(p, [await imageFile(p), await imageFile(p)]);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review'), 'The abort test did not open a preview');
+  p.shadow.querySelector('.devver-comment-editor-close').click(); await sleep(100);
+  assert(!p.shadow.querySelector('.devver-capture-review') && !p.shadow.querySelector('.devver-comment-editor'), 'Closing the editor aborts the active import batch and prevents later previews');
+  openEditor(p);
+  assert(items().length === 0 && p.shadow.querySelector('.devver-capture-thumbnail').hidden, 'A fresh editor starts without attachments from the aborted batch');
+  const staleTransfer = new p.win.DataTransfer(); staleTransfer.items.add(staleFile);
+  staleInput.files = staleTransfer.files;
+  staleInput.dispatchEvent(new p.win.Event('change', { bubbles: true })); await sleep(100);
+  assert(!p.shadow.querySelector('.devver-capture-review') && items().length === 0 && !p.shadow.querySelector('button[type="submit"]').disabled, 'A late file-picker result from a closed editor cannot modify the next draft');
+  p.close();
+
+  p = await preview(); p.win.DevverOverlay.configureScreenshots({ enabled: true }); openEditor(p);
+  await capture(p, { x: 60, y: 180, width: 120, height: 80 }); await accept(p);
+  const retainedPreview = p.shadow.querySelector('.devver-capture-thumbnail canvas');
+  const originalFetch = p.win.fetch;
+  let publicationStatus = 401, publicationAttempts = 0;
+  p.win.fetch = async (url, request) => {
+    if (request?.method === 'POST') {
+      publicationAttempts++;
+      if (publicationStatus) return new p.win.Response('', { status: publicationStatus });
+    }
+    return originalFetch(url, request);
+  };
+  for (const status of [401, 403]) {
+    publicationStatus = status;
+    p.shadow.querySelector('form').requestSubmit();
+    await waitFor(() => !p.shadow.querySelector('.devver-comment-editor') || !p.shadow.querySelector('button[type="submit"]').disabled, 'Rejected publication did not finish');
+    assert(p.shadow.querySelector('textarea')?.value === 'Page capture comment' && p.shadow.querySelector('.devver-capture-thumbnail canvas') === retainedPreview && retainedPreview.width > 0, `HTTP ${status} preserves the comment text and its validated image`);
+    assert(!p.shadow.querySelector('[data-submit-status]').hidden && p.shadow.querySelector('[data-submit-status]').textContent.includes('brouillon est conservé'), `HTTP ${status} reports failure in the retained editor`);
+    assert(p.comments.length === 0 && p.win.DevverOverlay.listComments().length === 0, `HTTP ${status} creates no remote or fallback local comment`);
+    p.doc.dispatchEvent(new p.win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await waitFor(() => !p.shadow.querySelector('.devver-overlay'), 'Authentication message did not close');
+    assert(p.shadow.querySelector('.devver-comment-editor') && retainedPreview.width > 0, `Escape dismisses the HTTP ${status} message without discarding the draft`);
+  }
+  publicationStatus = 0;
+  const retryForm = p.shadow.querySelector('form');
+  retryForm.requestSubmit(); retryForm.requestSubmit();
+  await waitFor(() => !p.shadow.querySelector('.devver-comment-editor'), 'Retry did not finish saving');
+  await waitFor(() => pins(p).length === 1, 'Retried comment did not render');
+  assert(publicationAttempts === 3 && p.comments.length === 1 && (await stored(p, p.comments[0].id)).images.length === 1, 'Retry publishes the retained image once and ignores simultaneous submissions');
+  assert(retainedPreview.width === 0, 'Successful retry releases the retained draft preview');
+  p.close();
+
+  const quotaDatabase = `devver-overlay-screenshots-test-${crypto.randomUUID()}`;
+  p = await preview({ beforeLoad(win) {
+    const open = win.indexedDB.open.bind(win.indexedDB);
+    win.indexedDB.open = (name, version) => open(name === 'devver-overlay-screenshots' ? quotaDatabase : name, version);
+  }});
+  p.win.DevverOverlay.configureScreenshots({ enabled: true }); openEditor(p);
+  const quotaFile = await imageFile(p);
+  const quotaImages = count => Array.from({ length: count }, (_, i) => ({ id: `seed-${i}`, blob: importedSaved.blob, width: 1600, height: 100 }));
+  await quotaRecords(p, Array.from({ length: 4 }, (_, i) => ({
+    key: [scope('overlay-tests'), `quota-count-${i}`], createdAt: Date.now() - 4000 + i * 1000, images: quotaImages(10),
+  })));
+  importFile(p, [quotaFile, quotaFile]);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review'), 'Quota import did not start'); await acceptImage(p);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review'), 'Quota import did not advance'); await accept(p);
+  const countComment = await publish(p);
+  let quota = await quotaRecords(p);
+  assert(quota.reduce((count, record) => count + record.images.length, 0) <= 40 && !quota.some(record => record.key[1] === 'quota-count-0') && quota.find(record => record.key[1] === countComment.id)?.images.length === 2, 'The storage image limit counts attachments and preserves the complete gallery being saved');
+  const largeBlob = new p.win.Blob([new Uint8Array(2 * 1024 * 1024)], { type: 'image/jpeg' });
+  await quotaRecords(p, [0, 1].map(i => ({
+    key: [scope('overlay-tests'), `quota-bytes-${i}`], createdAt: Date.now() - 3000 + i * 1000,
+    images: quotaImages(6).map(image => ({ ...image, blob: largeBlob })),
+  })), true);
+  openEditor(p); importFile(p, [quotaFile, quotaFile]);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review'), 'Byte-quota import did not start'); await acceptImage(p);
+  await waitFor(() => p.shadow.querySelector('.devver-capture-review'), 'Byte-quota import did not advance'); await accept(p);
+  const bytesComment = await publish(p);
+  quota = await quotaRecords(p);
+  assert(quota.reduce((bytes, record) => bytes + record.images.reduce((total, image) => total + image.blob.size, 0), 0) <= 20 * 1024 * 1024 && !quota.some(record => record.key[1] === 'quota-bytes-0') && quota.find(record => record.key[1] === bytesComment.id)?.images.length === 2, 'The storage byte limit evicts older galleries atomically and retains every new attachment');
+  p.close();
+  await new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase(quotaDatabase);
+    request.onsuccess = resolve; request.onerror = () => reject(request.error);
+  });
+  assert(nativeCalls === 0, 'No screen, window or alternate tab capture API was ever invoked');
+  out.textContent += `\nAll ${checks} checks passed.`;
+} catch (error) {
+  out.textContent += '\nFAIL ' + error.stack;
+  p?.close();
+  throw error;
+}
+</script>

@@ -82,6 +82,13 @@ export interface DevverConfig {
   authorName?: string;
 }
 
+export interface ScreenshotConfig {
+  /** Opt-in local screenshot prototype. Images are never sent to the API. */
+  enabled: boolean;
+  /** Optional companion-bundle URL for module/inline integrations. */
+  rendererUrl?: string;
+}
+
 declare global {
   interface Window {
     __DEVVER__?: DevverScriptConfig;
@@ -89,6 +96,7 @@ declare global {
 }
 
 export type DevverOverlayAPI = {
+  configureScreenshots: (config: ScreenshotConfig) => void;
   refreshPositions: () => void;
   destroy: () => void;
   show: (options?: OverlayOptions) => void;
