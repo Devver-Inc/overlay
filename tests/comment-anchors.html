@@ -8,8 +8,9 @@
   // Run in a browser against the bundle produced by npm run build.
   const output = document.querySelector("#results");
   const bundleUrl = new URL("../public/devver-overlay.iife.js", location.href);
+  bundleUrl.searchParams.set("test-run", crypto.randomUUID());
   const comments = [];
-  const order = '<button data-testid="action"><span>Order</span></button>';
+  const order = '<button id="order" data-testid="action"><span>Order</span></button>';
   const actions = `${order}<button data-testid="action">Cancel</button>`;
   const insertBefore = `<button data-testid="action">Save for later</button>`;
   const page = (buttons) => `<!doctype html><style>
@@ -130,12 +131,14 @@
     assert(pinOver(redeployed, "Order"), "A fresh preview resolves the stored anchor after the layout changes");
 
     findButton(redeployed.doc, "Order").remove();
-    await waitFor(() => pins(redeployed).length === 0, "A pin remained visible after its target was removed");
+    await waitFor(() => pins(redeployed).length === 1 && redeployed.overlay.querySelector('.devver-comment-pin').style.top !== "", "The pin disappeared after its target was removed");
     redeployed.overlay.querySelector('button[aria-label="Liste des commentaires"]').click();
+    await waitFor(() => [...redeployed.overlay.querySelectorAll(".devver-comment-drawer-item")].some((item) => item.textContent.includes("Position enregistrée utilisée")), "The drawer did not report coordinate fallback");
     const comment = [...redeployed.overlay.querySelectorAll(".devver-comment-drawer-item")]
       .find((item) => item.textContent.includes("Check the Order button"));
-    assert(comment?.textContent.includes("Ancrage indisponible"), "The drawer keeps the comment and flags its missing anchor");
+    assert(comment?.textContent.includes("Position enregistrée utilisée"), "The drawer keeps the comment and reports coordinate fallback");
     comment.click();
+    await waitFor(() => redeployed.overlay.querySelector('.devver-overlay-body'), "The fallback comment did not open");
     assert(redeployed.overlay.querySelector(".devver-overlay-body")?.textContent.includes("Check the Order button"),
       "The full comment remains readable after its anchor disappears");
 

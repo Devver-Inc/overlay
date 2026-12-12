@@ -164,7 +164,7 @@ export class CommentDrawer {
               </div>
               <div class="devver-comment-drawer-text">${text}</div>
               ${pageLabel ? `<div style="margin-top:4px;font-size:11px;color:var(--devver-text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${pageLabel}</div>` : ""}
-              ${unavailable.has(comment.id) ? '<div class="devver-comment-drawer-text">Ancrage indisponible sur cette page</div>' : ""}
+              ${unavailable.has(comment.id) ? '<div class="devver-comment-drawer-text">Position enregistrée utilisée</div>' : ""}
               ${uncertain.has(comment.id) ? '<div class="devver-comment-drawer-text">Page à confirmer</div>' : ""}
             </div>
           </button>

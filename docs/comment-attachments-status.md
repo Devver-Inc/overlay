@@ -1,9 +1,10 @@
 # Captures et images : état de la branche
 
-État vérifié le **3 décembre 2026**, sur `feat/overlay-comment-screenshots`, à
-partir de `0dc02f0` (`origin/dev` local). Les fonctionnalités décrites ci-dessous
-sont dans les changements locaux de cette branche ; ce document ne constitue
-pas une annonce de publication sur GitHub, jsDelivr ou une preview déployée.
+Captures validées le **3 décembre 2026** sur `feat/overlay-comment-screenshots`
+(`f330e05`), puis fusionnées et poussées sur `dev` le **12 décembre 2026**
+(`65d265f`). La reprise de l’ancrage se fait séparément sur
+`fix/overlay-anchor-fallback` : voir [son état et ses validations](anchor-fallback.md).
+Le test d’une preview déployée reste à réaliser.
 
 ## Documents de référence
 
@@ -167,9 +168,9 @@ jointes ou des futurs modules.
 
 ### Évolutions distinctes
 
-- [ ] Après cette branche, rétablir le comportement d’ancrage de `main` : cibler
-  l’élément cliqué et se replier sur les coordonnées enregistrées si la cible est
-  introuvable. Cette demande ne fait pas partie des modifications de capture.
+- [x] Reprise de l’ancrage sur `fix/overlay-anchor-fallback`, après fusion des
+  captures : élément réellement cliqué et coordonnées enregistrées si la cible
+  est introuvable. Voir [le détail de cette branche](anchor-fallback.md).
 - [ ] GitHub : création d’issue côté serveur, références durables aux pièces
   jointes, politique d’accès explicite. La connexion GitHub est une dépendance
   externe encore attendue ; aucune image ne doit être annoncée comme disponible
@@ -184,7 +185,9 @@ reprise des anciennes images nécessitera un parcours explicite d’envoi.
 
 ## Validation réalisée
 
-Dernier build local : `npm run build` réussi, `git diff --check` sans erreur.
+Validation de la branche capture avant fusion : `npm run build` réussi.
+Les suites ci-dessous ont aussi été relancées sur la branche d’ancrage ; ses
+vérifications supplémentaires sont décrites dans [la note d’ancrage](anchor-fallback.md).
 
 | Suite exécutée dans le navigateur local | Vérifications |
 | --- | ---: |

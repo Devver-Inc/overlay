@@ -433,10 +433,7 @@ export class DevverOverlay {
     const unavailable = new Set<string>();
     pageComments.forEach((comment, index) => {
       const pos = resolveAbsolutePosition(comment, this.anchorResolver);
-      if (!pos) {
-        unavailable.add(comment.id);
-        return;
-      }
+      if (pos.anchorUnavailable) unavailable.add(comment.id);
       pins.push({
         comment,
         x: pos.x - scroll.x,
@@ -965,11 +962,6 @@ export class DevverOverlay {
 
     this.anchorResolver.beginFrame();
     const pos = resolveAbsolutePosition(comment, this.anchorResolver);
-    if (!pos) {
-      this.showCommentModal(comment);
-      return;
-    }
-
     const scroll = getScrollPosition();
     const viewportX = pos.x - scroll.x;
     const viewportY = pos.y - scroll.y;
@@ -985,7 +977,7 @@ export class DevverOverlay {
         this.anchorResolver.beginFrame();
         const position = resolveAbsolutePosition(comment, this.anchorResolver);
         const newScroll = getScrollPosition();
-        this.showCommentModal(comment, position && {
+        this.showCommentModal(comment, {
           x: position.x - newScroll.x,
           y: position.y - newScroll.y,
         });
@@ -1016,7 +1008,7 @@ export class DevverOverlay {
         ${this.screenshotsEnabled ? '<section class="devver-saved-capture" data-saved-capture hidden></section>' : ""}
         ${uncertainRoute
           ? '<p>La page d’origine de ce commentaire est à confirmer.</p><button type="button" data-devver-bind-route>Afficher sur cette page</button><p>Ce choix est enregistré dans ce navigateur.</p>'
-          : anchor ? "" : '<p style="margin-top:8px;">Ancrage indisponible sur cette page</p>'}
+          : this.unavailableAnchors.has(comment.id) ? '<p style="margin-top:8px;">Élément introuvable. Position enregistrée utilisée.</p>' : ""}
       </div>
     `;
 
