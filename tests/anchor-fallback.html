@@ -1,0 +1,124 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Clicked element and coordinate fallback regression</title>
+<h1>Clicked element and coordinate fallback regression</h1>
+<pre id="results" role="status">Running...</pre>
+<script type="module">
+import {openPreview, commentOn, waitFor, pins, pinOver, dto} from './overlay-test-utils.js';
+const out = document.querySelector('#results');
+let checks = 0, p;
+function assert(value, message) {
+  if (!value) throw new Error(message);
+  out.textContent += `\nPASS ${++checks}: ${message}`;
+}
+function at(preview, x, y) {
+  const pin = pins(preview)[0];
+  return pins(preview).length === 1 && Math.abs(parseFloat(pin.style.left) - x) < 2 && Math.abs(parseFloat(pin.style.top) - y) < 2;
+}
+function atSaved(preview) {
+  const {normX, normY} = preview.comments[0].position;
+  return at(preview, normX * preview.doc.documentElement.scrollWidth - preview.win.scrollX,
+    normY * preview.doc.documentElement.scrollHeight - preview.win.scrollY);
+}
+try {
+  p = await openPreview('<button id="action" style="text-align:left"><span id="label" style="display:inline-block;width:90px;height:20px">Commander</span></button>');
+  let target = p.doc.querySelector('#label');
+  await commentOn(p, target);
+  assert(p.comments[0].position.anchor === '#label', 'Clicking text inside a button anchors to the clicked span');
+  p.doc.querySelector('button').style.paddingLeft = '40px';
+  await waitFor(() => pinOver(p, target), 'The pin did not follow the clicked span');
+  assert(pinOver(p, target) && !pinOver(p, p.doc.querySelector('button')), 'The pin follows the child geometry independently of the button centre');
+  p.doc.querySelector('button').id = 'renamed-action';
+  await new Promise(resolve => p.win.requestAnimationFrame(() => p.win.requestAnimationFrame(resolve)));
+  assert(pinOver(p, target), 'A unique child selector remains anchored when an unrelated parent ID changes');
+  p.close();
+
+  p = await openPreview('<button id="action" style="text-align:left"><svg width="60" height="30"><rect id="icon" x="10" y="5" width="30" height="20" fill="black"/></svg></button>');
+  target = p.doc.querySelector('#icon');
+  await commentOn(p, target);
+  assert(p.comments[0].position.anchor === '#icon', 'Clicking an SVG shape anchors to that shape');
+  p.doc.querySelector('svg').style.transform = 'translateX(60px)';
+  await waitFor(() => pinOver(p, target), 'The pin did not follow the SVG shape');
+  assert(pinOver(p, target), 'An SVG child keeps its own relative click position');
+  p.close();
+
+  p = await openPreview('<main><button>Commander</button></main>');
+  await commentOn(p, p.doc.querySelector('button'));
+  const structuralComment = p.comments[0], structuralUrl = p.win.location.href;
+  assert(!p.doc.querySelector('[data-devver-anchor]') && !structuralComment.position.anchor.includes('/*'), 'Automatic anchoring needs no Devver attribute or text fingerprint');
+  p.doc.querySelector('main').insertAdjacentHTML('afterbegin', '<button>Autre action</button>');
+  await waitFor(() => pinOver(p, p.doc.querySelectorAll('button')[1]), 'A sibling insertion lost the clicked node');
+  assert(pinOver(p, p.doc.querySelectorAll('button')[1]), 'The runtime cache retains the clicked node after sibling insertion');
+  p.close();
+  p = await openPreview('<main><button>Commander (1)</button></main>', {url: structuralUrl, comments: () => [structuralComment]});
+  assert(pinOver(p, p.doc.querySelector('button')), 'Reloading after a label change restores the structural anchor');
+  p.close();
+  const oldComment = {...structuralComment, position: {...structuralComment.position,
+    anchor: structuralComment.position.anchor + '/*devver-anchor-v1:5fc574a5*/'}};
+  p = await openPreview('<main><button aria-label="Nouveau libellé">Commander (2)</button></main>', {url: structuralUrl, comments: () => [oldComment]});
+  assert(pinOver(p, p.doc.querySelector('button')), 'Previously saved text fingerprints remain readable after text and aria-label changes');
+  p.close();
+
+  p = await openPreview('<main id="cart"><button id="order">Commander</button></main>');
+  target = p.doc.querySelector('#order');
+  await commentOn(p, target);
+  target.style.transform = 'translate(180px, 100px)';
+  await waitFor(() => pinOver(p, target), 'The target did not move before fallback');
+  target.remove();
+  await waitFor(() => atSaved(p), 'Removing the target did not restore saved coordinates');
+  assert(atSaved(p), 'Removing the target preserves its pin at the saved normalized coordinates');
+  p.shadow.querySelector('button[aria-label="Liste des commentaires"]').click();
+  assert(p.shadow.querySelector('.devver-comment-drawer-item').textContent.includes('Position enregistrée utilisée'), 'The drawer identifies coordinate fallback while retaining the pin');
+  p.shadow.querySelector('.devver-comment-drawer-item').click();
+  await waitFor(() => p.shadow.querySelector('.devver-overlay-body'), 'The fallback comment did not open');
+  assert(p.shadow.querySelector('.devver-overlay-body').textContent.includes('Review anchor') && p.shadow.querySelector('.devver-overlay-body').textContent.includes('Position enregistrée utilisée'), 'The comment remains readable from its fallback position');
+  p.win.DevverOverlay.close();
+  p.doc.querySelector('main').append(target);
+  await waitFor(() => pinOver(p, target), 'Restoring the target did not reconnect the pin');
+  assert(pinOver(p, target), 'A returning target automatically restores element-relative positioning');
+  target.style.display = 'none';
+  await waitFor(() => atSaved(p), 'A hidden target did not use coordinate fallback');
+  assert(atSaved(p), 'A zero-size hidden target keeps its pin at saved coordinates');
+  target.style.display = '';
+  await waitFor(() => pinOver(p, target), 'Showing the target did not restore its position');
+  assert(pinOver(p, target), 'Showing the target restores its pin without a reload');
+  target.remove();
+  p.doc.body.style.cssText = 'height:1200px;overflow:auto';
+  await waitFor(() => atSaved(p), 'Document resizing did not update normalized fallback');
+  assert(atSaved(p), 'Coordinate fallback scales with the document as on main');
+  p.win.scrollTo(0, 40);
+  await waitFor(() => p.win.scrollY === 40 && atSaved(p), 'Scrolling did not keep document coordinates');
+  assert(atSaved(p), 'Scrolling converts fallback document coordinates to viewport coordinates');
+  p.close();
+
+  p = await openPreview('<button data-testid="same">A</button><button data-testid="same">B</button>', {comments: win => [
+    {...dto(win, 'ambiguous', '[data-testid="same"]'), position: {...dto(win, 'ambiguous', '').position, anchor: '[data-testid="same"]', normX: .25, normY: .25}},
+  ]});
+  assert(at(p, p.doc.documentElement.scrollWidth / 4, p.doc.documentElement.scrollHeight / 4), 'An ambiguous selector uses saved coordinates instead of hiding the pin or guessing a target');
+  p.close();
+  p = await openPreview('<main>Page</main>', {comments: win => [dto(win, 'invalid', '[')]});
+  assert(atSaved(p), 'An invalid historical selector falls back without throwing');
+  p.close();
+
+  const absoluteId = crypto.randomUUID();
+  p = await openPreview('<main>Page</main>', {local: true, beforeLoad(win) {
+    win.localStorage.setItem(`devver-comments:${win.location.href}`, JSON.stringify([{
+      id: absoluteId, text: 'Absolute fallback', createdAt: new Date().toISOString(),
+      pageUrl: win.location.href, x: 70, y: 44, anchorSelector: '#missing',
+    }]));
+  }});
+  assert(at(p, 70, 44), 'An old comment without normalized coordinates uses its stored absolute coordinates');
+  p.win.localStorage.removeItem(`devver-comments:${p.win.location.href}`);
+  p.close();
+
+  p = await openPreview('<button data-devver-anchor="optional">Commander</button>');
+  await commentOn(p, p.doc.querySelector('button'));
+  assert(p.comments[0].position.anchor === '[data-devver-anchor="optional"]', 'Explicit Devver attributes remain supported as optional stable selectors');
+  p.close();
+  out.textContent += `\nAll ${checks} checks passed.`;
+} catch (error) {
+  out.textContent += '\nFAIL ' + error.stack;
+  p?.close();
+  throw error;
+}
+</script>

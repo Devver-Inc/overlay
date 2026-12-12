@@ -248,7 +248,7 @@ Le fichier est servi gratuitement via [jsDelivr](https://www.jsdelivr.com/) depu
   `html2canvas-pro`, construit lors de la publication des assets.
 - Build local observé : environ **29 Ko gzip** pour le SDK et **69 Ko gzip** pour
   le moteur de capture chargé à la demande. Ces tailles évolueront avec le code.
-- [145 vérifications locales et leurs limites](docs/comment-attachments-status.md#validation-réalisée).
+- [166 vérifications de l’ancrage et des captures](docs/anchor-fallback.md#validation).
 
 ---
 

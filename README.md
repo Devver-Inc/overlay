@@ -7,8 +7,8 @@ Widget de commentaires façon Figma pour annoter n'importe quelle page web. Desi
 - [Ce qui est fait, ce qui reste à faire et les validations réalisées](docs/comment-attachments-status.md).
 - [Contrat backend proposé : commentaire et images envoyés au clic Publier](docs/comment-attachments-api.md).
 
-Sur `feat/overlay-comment-screenshots`, la capture, les imports, le floutage et les
-galeries fonctionnent avec une persistance locale des images. Leur upload backend
+La capture, les imports, le floutage et les galeries ont été intégrés à `dev`
+(`65d265f`) avec une persistance locale des images. Leur upload backend
 et leur activation automatique dans une preview injectée ne sont pas encore
 implémentés. Le contrat HTTP documenté est une proposition à valider avec le back.
 
@@ -103,11 +103,21 @@ DevverOverlay.refreshPositions();
 DevverOverlay.destroy();
 ```
 
-Pour un ancrage durable, attribuez une valeur unique et stable à l’élément :
-`<button data-devver-anchor="cart-submit">Commander</button>`.
-Le texte peut ensuite changer sans déplacer le commentaire vers un autre élément.
-Les listes qui réutilisent leurs éléments HTML doivent exposer la clé métier de
-la ligne avec `data-id`, afin de distinguer les différentes lignes.
+L’ancrage est automatique et cible l’élément sous le clic, y compris un texte ou
+une forme SVG dans un bouton. Aucun attribut Devver n’est nécessaire. Le SDK
+utilise les identifiants et attributs existants, puis un chemin CSS structurel,
+sans dépendre du texte de l’élément.
+
+Si la cible est introuvable, masquée ou ambiguë, la pastille reste affichée aux
+coordonnées enregistrées : coordonnées normalisées du document, puis coordonnées
+absolues si les premières sont absentes. Une cible qui réapparaît est suivie à
+nouveau automatiquement.
+
+`data-devver-anchor` reste un identifiant stable **facultatif**, par exemple
+`<button data-devver-anchor="cart-submit">Commander</button>`. Les clés de ligne
+`data-id` déjà présentes peuvent identifier une ligne dans le sélecteur. Si cette
+ligne n’est plus retrouvée, la pastille revient aux coordonnées enregistrées.
+Voir le [fonctionnement et les validations de l’ancrage](docs/anchor-fallback.md).
 
 Les commentaires des anciennes versions dont la route avec `#` a été perdue
 restent accessibles dans la liste avec « Page à confirmer ». « Afficher sur cette
@@ -293,6 +303,8 @@ npm run preview  # Preview du build
 Après `npm run build`, servir la racine du dépôt avec un serveur HTTP puis ouvrir :
 
 - `tests/comment-anchors.html` : ancrage, navigation et compatibilité des positions ;
+- `tests/anchor-fallback.html` : élément réellement cliqué, SVG, changements de
+  texte après rechargement, cibles absentes/masquées/ambiguës et coordonnées de repli ;
 - `tests/overlay-lifecycle.html` : libellés, lignes réutilisées, animations,
   commentaires historiques, changements de contexte et nettoyage ;
 - `tests/comment-screenshots.html` : rendu réel de la page, sélection et recadrage,

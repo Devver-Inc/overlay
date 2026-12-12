@@ -19,19 +19,22 @@ try {
   target.textContent = 'Order (1)';
   await sleep(100);
   assert(pinOver(p, target), 'A changing label preserves the existing target');
+  const savedX = parseFloat(pins(p)[0].style.left);
+  target.style.transform = 'translateX(80px)';
+  await waitFor(() => pinOver(p, target), 'The original target did not move');
   p.doc.querySelector('section').dataset.id = 'row-b';
-  await waitFor(() => pins(p).length === 0, 'Recycled row retained the old comment');
-  assert(true, 'Reusing a DOM node for a different row does not reuse its comment');
+  await waitFor(() => pins(p).length === 1 && Math.abs(parseFloat(pins(p)[0].style.left) - savedX) < 2, 'The recycled row did not use coordinate fallback');
+  assert(true, 'Reusing a DOM node for a different row keeps the pin at its saved coordinates');
   p.doc.querySelector('section').dataset.id = 'row-a';
-  await waitFor(() => pins(p).length === 1, 'Original identity was not restored');
+  await waitFor(() => pinOver(p, target), 'Original identity was not restored');
   assert(pinOver(p, target), 'Restoring the business identity restores its pin');
   p.close();
 
   p = await openPreview('<main id="cart"><button>Order</button><button>Cancel</button></main>');
   await commentOn(p, p.doc.querySelector('button'));
   p.doc.querySelector('main').innerHTML = '<button>Order</button><button>Order</button>';
-  await waitFor(() => pins(p).length === 0, 'Ambiguous replacement acquired a pin');
-  assert(true, 'Identical replacement candidates remain unanchored');
+  await waitFor(() => pinOver(p, p.doc.querySelector('button')), 'A label change invalidated a unique structural selector');
+  assert(true, 'Identical labels do not invalidate a unique structural selector');
   p.doc.querySelector('button').remove();
   await waitFor(() => pins(p).length === 1, 'Unique remount did not restore its pin');
   assert(pinOver(p, p.doc.querySelector('button')), 'A unique replacement restores the anchor');
