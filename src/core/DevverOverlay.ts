@@ -8,7 +8,9 @@ import type {
   CommentItem,
   DevverConfig,
   OverlayOptions,
+  ScreenshotConfig,
 } from "../types";
+import { ScreenshotStore, type ScreenshotAttachment } from "../services/screenshotService";
 import {
   CommentApiAuthError,
   CommentService,
@@ -23,6 +25,7 @@ import { CommentLayer, type PinRenderItem } from "../ui/commentLayer";
 import { CommentEditor } from "../ui/commentEditor";
 import { CommentDrawer } from "../ui/commentDrawer";
 import { Modal } from "../ui/modal";
+import { ScreenshotPreview } from "../ui/screenshotPreview";
 import { SettingsPanel } from "../ui/settingsPanel";
 import { escapeHtml, isCommentUi } from "../utils/sanitize";
 import {
@@ -119,6 +122,9 @@ export class DevverOverlay {
   private commentLoadId = 0;
   private destroyed = false;
   private readonly anchorResolver = new AnchorResolver();
+  private screenshotsEnabled = false;
+  private screenshotRendererUrl: string | undefined;
+  private readonly screenshotStore = new ScreenshotStore();
   private readonly layoutTracker: LayoutTracker;
   private stopWatchingUrl = (): void => {};
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
@@ -819,6 +825,11 @@ export class DevverOverlay {
   private readonly handleEscape = (e: KeyboardEvent): void => {
     if (e.key !== "Escape") return;
 
+    if (this.modal.isOpen()) {
+      this.modal.close();
+      return;
+    }
+
     if (this.settingsPanel.isOpen()) {
       this.settingsPanel.close();
       this.updateToolbarState();
@@ -861,10 +872,13 @@ export class DevverOverlay {
       authorName: this.authorName,
       lockAuthor: this.authService.isAuthenticated(),
       requireEmail,
-      onSubmit: async (text, guestEmail) => {
+      screenshots: this.screenshotsEnabled,
+      captureHost: this.shadowHost,
+      rendererUrl: this.screenshotRendererUrl,
+      onSubmit: async (text, guestEmail, screenshots) => {
         // Remove preview pin (will be replaced by real pin after save)
         this.commentLayer.removePreviewPin();
-        await this.saveComment(text, anchor, guestEmail);
+        await this.saveComment(text, anchor, guestEmail, screenshots);
       },
       onCancel: () => {
         // Remove preview pin on cancel
@@ -880,9 +894,10 @@ export class DevverOverlay {
   /**
    * Save a new comment
    */
-  private async saveComment(text: string, anchor: AnchorData, guestEmail?: string): Promise<void> {
+  private async saveComment(text: string, anchor: AnchorData, guestEmail?: string, screenshots: readonly ScreenshotAttachment[] = []): Promise<void> {
     const context = this.commentConfig;
     const pageUrl = this.pageUrl;
+    const screenshotScope = this.getScreenshotScope();
     try {
       const resolvedGuestEmail =
         guestEmail ?? this.commentConfig.guestEmail ?? this.getAuthenticatedCommentEmail();
@@ -903,6 +918,15 @@ export class DevverOverlay {
       this.setComments([...this.comments, comment]);
       this.scheduleRender();
       this.updateToolbarBadge();
+      if (screenshots.length && this.screenshotsEnabled) {
+        try {
+          await this.screenshotStore.put(screenshotScope, comment.id, screenshots);
+        } catch {
+          if (!this.destroyed && context === this.commentConfig) this.showAuthMessage(
+            "Commentaire enregistré", "Le commentaire a été enregistré, mais ses images n’ont pas pu être enregistrées.",
+          );
+        }
+      }
     } catch (error) {
       if (this.destroyed || context !== this.commentConfig) return;
       if (error instanceof CommentApiAuthError) {
@@ -917,7 +941,8 @@ export class DevverOverlay {
           );
         }
         if (error.code === "auth_required") this.requestSignIn();
-        return;
+        // The editor must retain its text and images when publication fails.
+        throw error;
       }
 
       throw error;
@@ -988,12 +1013,14 @@ export class DevverOverlay {
           <span style="color: var(--devver-text-muted); font-size: 12px;">${escapeHtml(date)}</span>
         </div>
         <p style="margin: 0; white-space: pre-wrap;">${escapeHtml(comment.text)}</p>
+        ${this.screenshotsEnabled ? '<section class="devver-saved-capture" data-saved-capture hidden></section>' : ""}
         ${uncertainRoute
           ? '<p>La page d’origine de ce commentaire est à confirmer.</p><button type="button" data-devver-bind-route>Afficher sur cette page</button><p>Ce choix est enregistré dans ce navigateur.</p>'
           : anchor ? "" : '<p style="margin-top:8px;">Ancrage indisponible sur cette page</p>'}
       </div>
     `;
 
+    const previews = new Map<string, ScreenshotPreview>();
     this.modal.show({
       title: `Commentaire #${index}`,
       content,
@@ -1001,7 +1028,56 @@ export class DevverOverlay {
       showBackdrop: false,
       anchorX: anchor?.x,
       anchorY: anchor?.y,
+      onClose: () => {
+        for (const preview of previews.values()) preview.dispose();
+        previews.clear();
+      },
     });
+    const captureSection = this.shadowRoot.querySelector<HTMLElement>("[data-saved-capture]");
+    const scope = this.getScreenshotScope();
+    if (captureSection) void this.screenshotStore.get(scope, comment.id).then((stored) => {
+      if (!captureSection.isConnected || scope !== this.getScreenshotScope()) return;
+      let captures = stored;
+      const render = (): void => {
+        if (!captureSection.isConnected || scope !== this.getScreenshotScope()) return;
+        const note = document.createElement("p");
+        note.textContent = captures.length === 1
+          ? "1 image jointe au commentaire."
+          : `${captures.length} images jointes au commentaire.`;
+        const gallery = document.createElement("div");
+        gallery.className = "devver-saved-capture-list";
+        for (const [index, capture] of captures.entries()) {
+          const label = `Image ${index + 1} associée au commentaire`;
+          let preview = previews.get(capture.id);
+          if (!preview) { preview = new ScreenshotPreview(capture, label, 720); previews.set(capture.id, preview); }
+          preview.setLabel(label);
+          const item = document.createElement("div");
+          item.className = "devver-capture-item";
+          item.dataset.imageId = capture.id;
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.textContent = `Supprimer l’image ${index + 1}`;
+          remove.addEventListener("click", async () => {
+            remove.disabled = true;
+            try {
+              await this.screenshotStore.delete(scope, comment.id, capture.id);
+              previews.get(capture.id)?.dispose();
+              previews.delete(capture.id);
+              captures = captures.filter((image) => image.id !== capture.id);
+              render();
+            } catch {
+              note.textContent = "L’image n’a pas pu être supprimée. Réessayez.";
+              remove.disabled = false;
+            }
+          });
+          item.append(preview.element, remove);
+          gallery.append(item);
+        }
+        captureSection.replaceChildren(note, gallery);
+        captureSection.hidden = captures.length === 0;
+      };
+      render();
+    }, () => {});
     this.shadowRoot.querySelector("[data-devver-bind-route]")?.addEventListener("click", () => {
       try {
         const bound = this.commentService.bindCommentToPage(comment, this.pageUrl);
@@ -1163,6 +1239,21 @@ export class DevverOverlay {
     if (!this.destroyed) this.layoutTracker.schedule(true);
   }
 
+  private getScreenshotScope(): string {
+    const { mode, baseUrl, projectId, repo, branch } = this.commentConfig;
+    return JSON.stringify([mode, baseUrl, projectId, repo, branch]);
+  }
+
+  public configureScreenshots(config: ScreenshotConfig): void {
+    if (this.destroyed) return;
+    this.commentEditor.close();
+    this.commentLayer.removePreviewPin();
+    this.modal.destroy();
+    this.screenshotsEnabled = config.enabled;
+    this.screenshotRendererUrl = config.rendererUrl;
+    if (!config.enabled) this.screenshotStore.close();
+  }
+
   private defer(callback: () => void, delay: number): void {
     const timer = setTimeout(() => {
       this.timers.delete(timer);
@@ -1178,6 +1269,7 @@ export class DevverOverlay {
     this.layoutTracker.destroy();
     this.stopWatchingUrl();
     this.commentService.destroy();
+    this.screenshotStore.close();
     this.anchorResolver.clear();
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();

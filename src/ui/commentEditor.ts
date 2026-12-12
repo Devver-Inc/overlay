@@ -2,7 +2,12 @@
  * Comment Editor - UI for creating new comments
  */
 
-type SubmitHandler = (text: string, guestEmail?: string) => void | Promise<void>;
+import { decodeScreenshot, importScreenshot, MAX_SCREENSHOTS_PER_COMMENT, type ScreenshotAttachment } from "../services/screenshotService";
+import { capturePage } from "../capture/capturePage";
+import { reviewScreenshot } from "./screenshotReview";
+import { ScreenshotPreview } from "./screenshotPreview";
+
+type SubmitHandler = (text: string, guestEmail?: string, screenshots?: readonly ScreenshotAttachment[]) => void | Promise<void>;
 type CancelHandler = () => void;
 type ChangeAuthorHandler = () => void;
 
@@ -12,6 +17,9 @@ interface CommentEditorOptions {
   authorName: string;
   lockAuthor?: boolean;
   requireEmail?: boolean;
+  screenshots?: boolean;
+  captureHost?: HTMLElement;
+  rendererUrl?: string;
   onSubmit: SubmitHandler;
   onCancel: CancelHandler;
   onChangeAuthor: ChangeAuthorHandler;
@@ -35,6 +43,11 @@ export class CommentEditor {
   private editor: HTMLElement | null = null;
   private readonly container: HTMLElement | ShadowRoot;
   private frame = 0;
+  private captureAbort: AbortController | undefined;
+  private screenshots: ScreenshotAttachment[] = [];
+  private readonly thumbnails = new Map<string, { blob: Blob; preview: ScreenshotPreview }>();
+  private nextImageId = 0;
+  private stopPositioning = (): void => {};
 
   constructor(container: HTMLElement | ShadowRoot) {
     this.container = container;
@@ -80,6 +93,15 @@ export class CommentEditor {
         </div>
         ${emailField}
         <textarea name="comment" placeholder="Écrivez votre commentaire..." required></textarea>
+        ${options.screenshots ? `<div class="devver-capture-controls">
+          <button type="button" data-capture="take">Capturer une zone de cette page</button>
+          <button type="button" data-capture="import">Importer des images</button>
+          <input type="file" data-capture="file" accept="image/png,image/jpeg,image/webp" aria-label="Images à importer" multiple hidden>
+          <p data-capture-count>0/${MAX_SCREENSHOTS_PER_COMMENT} images</p>
+          <div class="devver-capture-thumbnail" aria-label="Images du commentaire" hidden></div>
+          <p role="status" data-capture-status></p>
+        </div>` : ""}
+        <p role="status" data-submit-status hidden></p>
         <div class="devver-comment-editor-actions">
           <button type="button" class="devver-comment-editor-cancel">Annuler</button>
           <button type="submit" class="devver-comment-editor-submit">Publier</button>
@@ -93,6 +115,139 @@ export class CommentEditor {
     const form = editor.querySelector("form");
     const textarea = editor.querySelector("textarea");
     const emailInput = editor.querySelector<HTMLInputElement>(".devver-comment-editor-email");
+    const submitStatus = editor.querySelector<HTMLElement>("[data-submit-status]")!;
+    let submitting = false;
+    const position = (): void => {
+      const { width, height } = editor.getBoundingClientRect();
+      editor.style.left = `${Math.max(12, Math.min(options.x - width / 2, innerWidth - width - 12))}px`;
+      const above = options.y - height - 16;
+      editor.style.top = `${Math.max(12, Math.min(above >= 12 ? above : options.y + 16, innerHeight - height - 12))}px`;
+    };
+    const status = editor.querySelector<HTMLElement>("[data-capture-status]");
+    const imageSummary = (): string => {
+      const count = this.screenshots.length;
+      return count ? `${count} ${count === 1 ? "image jointe" : "images jointes"} au commentaire.` : "";
+    };
+    const refreshCapture = (): void => {
+      const busy = Boolean(this.captureAbort) || submitting;
+      editor.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button[data-capture], input[data-capture], button[type=submit]").forEach((control) => {
+        const addsImage = ["take", "import", "file"].includes(control.dataset.capture ?? "");
+        control.disabled = busy || (addsImage && this.screenshots.length >= MAX_SCREENSHOTS_PER_COMMENT);
+      });
+      const thumbnail = editor.querySelector<HTMLElement>(".devver-capture-thumbnail");
+      if (thumbnail) thumbnail.hidden = this.screenshots.length === 0;
+      const count = editor.querySelector<HTMLElement>("[data-capture-count]");
+      if (count) count.textContent = `${this.screenshots.length}/${MAX_SCREENSHOTS_PER_COMMENT} images`;
+      position();
+    };
+    const showDraft = (): void => {
+      for (const [id, thumbnail] of this.thumbnails) {
+        if (this.screenshots.find((image) => image.id === id)?.blob !== thumbnail.blob) {
+          thumbnail.preview.dispose();
+          this.thumbnails.delete(id);
+        }
+      }
+      const gallery = editor.querySelector<HTMLElement>(".devver-capture-thumbnail");
+      if (gallery) gallery.replaceChildren(...this.screenshots.map((screenshot, index) => {
+        const label = `Image ${index + 1} vérifiée, associée au brouillon`;
+        let thumbnail = this.thumbnails.get(screenshot.id);
+        if (!thumbnail) {
+          thumbnail = { blob: screenshot.blob, preview: new ScreenshotPreview(screenshot, label, 320) };
+          this.thumbnails.set(screenshot.id, thumbnail);
+        }
+        thumbnail.preview.setLabel(label);
+        const item = document.createElement("div");
+        item.className = "devver-capture-item";
+        item.dataset.imageId = screenshot.id;
+        const actions = document.createElement("div");
+        for (const [action, label] of [["review", "Vérifier"], ["remove", "Retirer"]]) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.dataset.capture = action;
+          button.textContent = label;
+          button.setAttribute("aria-label", `${label} l’image ${index + 1}`);
+          actions.append(button);
+        }
+        item.append(thumbnail.preview.element, actions);
+        return item;
+      }));
+      refreshCapture();
+    };
+    const prepareCaptures = async (loads: (() => Promise<HTMLCanvasElement>)[], replaceId?: string): Promise<void> => {
+      if (this.editor !== editor || submitting || this.captureAbort) return;
+      const remaining = MAX_SCREENSHOTS_PER_COMMENT - this.screenshots.length;
+      if (!replaceId && loads.length > remaining) {
+        if (status) status.textContent = `Vous pouvez encore ajouter ${remaining} ${remaining === 1 ? "image" : "images"}, avec un maximum de ${MAX_SCREENSHOTS_PER_COMMENT} par commentaire.`;
+        return;
+      }
+      const controller = new AbortController();
+      this.captureAbort = controller;
+      const errors = new Set<string>();
+      refreshCapture();
+      try {
+        for (let index = 0; index < loads.length; index++) {
+          if (controller.signal.aborted || this.editor !== editor) return;
+          if (status) status.textContent = `Préparation de l’image ${index + 1} sur ${loads.length}…`;
+          try {
+            const source = await loads[index]();
+            if (controller.signal.aborted) { source.width = source.height = 0; return; }
+            const draft = await reviewScreenshot(this.container, source, controller.signal, { current: index + 1, total: loads.length });
+            if (controller.signal.aborted || this.editor !== editor) return;
+            // Cancel stops the remaining batch, retaining images already accepted.
+            if (!draft) break;
+            if (replaceId) {
+              this.screenshots = this.screenshots.map((image) => image.id === replaceId ? { ...draft, id: replaceId } : image);
+            } else {
+              const id = typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `image-${Date.now()}-${++this.nextImageId}`;
+              this.screenshots.push({ ...draft, id });
+            }
+            showDraft();
+          } catch (error) {
+            if (controller.signal.aborted || this.editor !== editor) return;
+            if (error instanceof DOMException && error.name === "AbortError") break;
+            errors.add(error instanceof Error ? error.message : "Impossible de préparer l’image.");
+          }
+        }
+        if (status) status.textContent = [
+          imageSummary(),
+          ...errors,
+        ].filter(Boolean).join(" ");
+      } finally {
+        if (this.captureAbort === controller) {
+          this.captureAbort = undefined;
+          if (this.editor === editor) {
+            refreshCapture();
+            if (replaceId) [...editor.querySelectorAll<HTMLElement>("[data-image-id]")]
+              .find((item) => item.dataset.imageId === replaceId)?.querySelector<HTMLButtonElement>('[data-capture="review"]')?.focus();
+          }
+        }
+      }
+    };
+    editor.querySelector('[data-capture="take"]')?.addEventListener("click", () => {
+      void prepareCaptures([() => capturePage(options.captureHost!, this.captureAbort!.signal, options.rendererUrl)]);
+    });
+    const fileInput = editor.querySelector<HTMLInputElement>('[data-capture="file"]');
+    editor.querySelector('[data-capture="import"]')?.addEventListener("click", () => fileInput?.click());
+    fileInput?.addEventListener("change", () => {
+      const files = [...(fileInput.files ?? [])];
+      // Allow choosing the same file again after cancelling its preview.
+      fileInput.value = "";
+      if (files.length) void prepareCaptures(files.map((file) => () => importScreenshot(file)));
+    });
+    editor.querySelector(".devver-capture-thumbnail")?.addEventListener("click", (event) => {
+      if (submitting || this.captureAbort) return;
+      const button = (event.target as Element).closest<HTMLButtonElement>("button[data-capture]");
+      const id = button?.closest<HTMLElement>("[data-image-id]")?.dataset.imageId;
+      const image = this.screenshots.find((image) => image.id === id);
+      if (!image) return;
+      if (button?.dataset.capture === "review") void prepareCaptures([() => decodeScreenshot(image.blob)], image.id);
+      if (button?.dataset.capture === "remove") {
+        this.screenshots = this.screenshots.filter((item) => item.id !== image.id);
+        if (status) status.textContent = imageSummary();
+        showDraft();
+        editor.querySelector<HTMLButtonElement>('[data-capture="import"]')?.focus();
+      }
+    });
 
     const handleCancel = (): void => {
       options.onCancel();
@@ -110,11 +265,16 @@ export class CommentEditor {
 
     form?.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (this.captureAbort || submitting) return;
       if (!(textarea instanceof HTMLTextAreaElement)) return;
       const value = textarea.value.trim();
       if (!value) return;
 
       const guestEmail = emailInput?.value.trim() || undefined;
+      submitting = true;
+      submitStatus.hidden = true;
+      submitStatus.textContent = "";
+      refreshCapture();
 
       // Disable form while submitting
       const submitBtn = editor.querySelector(".devver-comment-editor-submit") as HTMLButtonElement;
@@ -124,10 +284,15 @@ export class CommentEditor {
       }
 
       try {
-        await options.onSubmit(value, guestEmail);
-        this.close();
+        await options.onSubmit(value, guestEmail, [...this.screenshots]);
+        if (this.editor === editor) this.close();
       } catch (error) {
+        if (this.editor !== editor) return;
         console.warn("[DevverOverlay] Unable to submit comment", error);
+        submitting = false;
+        submitStatus.textContent = "Publication impossible. Votre brouillon est conservé. Réessayez.";
+        submitStatus.hidden = false;
+        refreshCapture();
         if (submitBtn) {
           submitBtn.disabled = false;
           submitBtn.textContent = "Publier";
@@ -137,6 +302,9 @@ export class CommentEditor {
 
     this.container.appendChild(editor);
     this.editor = editor;
+    refreshCapture();
+    window.addEventListener("resize", position);
+    this.stopPositioning = () => window.removeEventListener("resize", position);
 
     // Auto-focus textarea
     this.frame = requestAnimationFrame(() => {
@@ -158,6 +326,12 @@ export class CommentEditor {
    * Close and remove the editor
    */
   public close(): void {
+    this.captureAbort?.abort();
+    this.captureAbort = undefined;
+    this.screenshots = [];
+    for (const thumbnail of this.thumbnails.values()) thumbnail.preview.dispose();
+    this.thumbnails.clear();
+    this.stopPositioning();
     cancelAnimationFrame(this.frame);
     this.editor?.remove();
     this.editor = null;

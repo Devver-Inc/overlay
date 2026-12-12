@@ -1,0 +1,163 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Screenshot robustness regression</title>
+<h1>Screenshot robustness regression</h1>
+<pre id="results" role="status">Running...</pre>
+<script type="module">
+import {openPreview, waitFor, sleep, pins} from './overlay-test-utils.js';
+const out = document.querySelector('#results');
+const bundle = new URL('../public/devver-overlay.iife.js', location.href);
+bundle.searchParams.set('test-run', crypto.randomUUID());
+const html = `<style>html,body{margin:0;height:1500px;background:#fff}#target{position:absolute;left:20px;top:15px}#red{position:absolute;left:50px;top:150px;width:300px;height:220px;background:rgb(224,16,32)}</style><button id="target" data-devver-anchor="target">Annoter</button><div id="red"></div>`;
+let p, checks = 0;
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+  out.textContent += `\nPASS ${++checks}: ${message}`;
+}
+async function preview(options = {}) {return openPreview(html, {bundle:bundle.href, ...options});}
+function editor() {
+  p.win.DevverOverlay.configureScreenshots({enabled:true});
+  p.win.DevverOverlay.enableComments();
+  const target=p.doc.querySelector('#target'), rect=target.getBoundingClientRect();
+  target.dispatchEvent(new p.win.MouseEvent('click', {bubbles:true, composed:true, cancelable:true, clientX:rect.left+rect.width/2, clientY:rect.top+rect.height/2}));
+  p.shadow.querySelector('textarea').value='Robustness regression';
+}
+function pointer(element, type, id, x, y, primary = true) {
+  element.dispatchEvent(new p.win.PointerEvent(type, {pointerId:id, pointerType:'touch', isPrimary:primary, button:0, clientX:x, clientY:y, bubbles:true}));
+}
+function drag(canvas) {
+  const r=canvas.getBoundingClientRect();
+  pointer(canvas,'pointerdown',1,r.left,r.top);
+  pointer(canvas,'pointermove',1,r.right,r.bottom);
+  pointer(canvas,'pointerup',1,r.right,r.bottom);
+}
+async function imageFile(size = 100) {
+  const canvas=p.doc.createElement('canvas');canvas.width=canvas.height=size;
+  const context=canvas.getContext('2d');
+  for(let x=0;x<size;x+=8) {context.fillStyle=x%16?'#fff':'#000';context.fillRect(x,0,8,size);}
+  const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+  canvas.width=canvas.height=0;
+  return new p.win.File([blob],'test.png',{type:'image/png'});
+}
+async function importFile(file) {
+  const transfer=new p.win.DataTransfer();transfer.items.add(file);
+  const input=p.shadow.querySelector('[data-capture="file"]');input.files=transfer.files;input.dispatchEvent(new p.win.Event('change'));
+  await waitFor(()=>p.shadow.querySelector('.devver-capture-review canvas'),'Import did not open a review');
+  return p.shadow.querySelector('.devver-capture-review canvas');
+}
+async function accept(waitPreview = true) {
+  p.shadow.querySelector('[data-action="use"]').click();
+  await waitFor(()=>!p.shadow.querySelector('.devver-capture-review')&&!p.shadow.querySelector('button[type="submit"]').disabled,'Review did not complete');
+  if(waitPreview) await waitFor(()=>p.shadow.querySelector('.devver-capture-thumbnail canvas[data-preview-state="ready"]'),'Thumbnail did not render');
+}
+const samePixels=(a,b)=>a.length===b.length&&a.every((value,i)=>value===b[i]);
+try {
+  p=await preview();
+  const api=p.win.DevverOverlay;
+  let firstClosed=0, childClosed=0, unusedClosed=0;
+  api.show({title:'First',onClose:()=>{firstClosed++;api.show({title:'Child',onClose:()=>childClosed++});}});
+  api.show({title:'Replacement',onClose:()=>unusedClosed++});
+  assert(p.shadow.querySelectorAll('.devver-overlay').length===1&&p.shadow.querySelector('.devver-overlay-title').textContent==='Child','A show() from onClose owns the single remaining modal');
+  api.close();await sleep(350);
+  assert(!p.shadow.querySelector('.devver-overlay')&&!api.isOpen()&&firstClosed===1&&childClosed===1&&unusedClosed===0,'Closing a reentrant modal leaves no orphan and runs only displayed callbacks once');
+  api.show({title:'Destroy',onClose:()=>api.show({title:'Unexpected'})});
+  api.configureScreenshots({enabled:true});
+  assert(!p.shadow.querySelector('.devver-overlay')&&!api.isOpen(),'Teardown prevents onClose from recreating a modal');
+  api.show({title:'Reusable'});api.close();api.show({title:'Latest'});await sleep(350);
+  assert(p.shadow.querySelectorAll('.devver-overlay').length===1&&p.shadow.querySelector('.devver-overlay-title').textContent==='Latest','A replacement cancels an older close timer and the modal remains reusable');
+  p.close();
+
+  p=await preview();editor();p.shadow.querySelector('[data-capture="take"]').click();
+  const surface=p.shadow.querySelector('.devver-page-selection');
+  const note=p.shadow.querySelector('[data-selection-size]');
+  pointer(surface,'pointerdown',1,100,150);pointer(surface,'pointermove',1,300,300);await sleep(30);
+  const initial=note.textContent;
+  pointer(surface,'pointerdown',2,500,300,false);pointer(surface,'pointermove',2,510,310,false);pointer(surface,'pointerup',2,510,310,false);
+  pointer(surface,'pointercancel',2,510,310,false);await sleep(30);
+  assert(note.textContent===initial,'Secondary touches and cancellations cannot replace or clear the primary selection');
+  pointer(surface,'pointermove',1,350,350);pointer(surface,'pointerup',1,350,350);
+  assert(note.textContent==='250 × 200 px'&&!p.shadow.querySelector('[data-selection="use"]').disabled,'The primary finger completes the intended capture rectangle');
+  pointer(surface,'pointerdown',3,100,150);pointer(surface,'pointermove',3,200,250);pointer(surface,'lostpointercapture',3,200,250);
+  assert(p.shadow.querySelector('[data-selection="use"]').disabled&&p.shadow.querySelector('.devver-selection-rectangle').hidden,'Losing the active pointer capture cancels only the unfinished gesture');
+  pointer(surface,'pointerdown',4,60,170);pointer(surface,'pointermove',4,160,270);pointer(surface,'pointerup',4,160,270);
+  p.shadow.querySelector('[data-selection="use"]').click();
+  await waitFor(()=>p.shadow.querySelector('.devver-capture-review canvas'),'Selection did not recover after lost pointer capture');
+  assert(p.shadow.querySelector('.devver-capture-review canvas').width>0,'A fresh gesture captures normally after interruption');
+  p.close();
+
+  const violations=[];let objectURLs=0;
+  p=await preview({beforeLoad(win) {
+    win.document.addEventListener('securitypolicyviolation',event=>violations.push(event.violatedDirective));
+    const meta=win.document.createElement('meta');meta.httpEquiv='Content-Security-Policy';
+    meta.content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'none'; connect-src 'self' https://example.invalid";
+    win.document.head.append(meta);
+    const create=win.URL.createObjectURL.bind(win.URL);
+    win.URL.createObjectURL=blob=>{objectURLs++;return create(blob);};
+  }});editor();
+  await importFile(await imageFile());await accept();
+  let thumbnail=p.shadow.querySelector('.devver-capture-thumbnail canvas');
+  assert(thumbnail.width>0&&thumbnail.getAttribute('role')==='img'&&thumbnail.hasAttribute('aria-label'),'Imports produce accessible canvas thumbnails under img-src none');
+  p.shadow.querySelector('[data-capture="review"]').click();await waitFor(()=>p.shadow.querySelector('.devver-capture-review canvas'),'CSP re-review failed');await accept();
+  assert(thumbnail.width===0&&thumbnail.height===0,'Replacing a preview releases the old pixel buffer');
+  const currentThumbnail=p.shadow.querySelector('.devver-capture-thumbnail canvas');
+  p.shadow.querySelector('form').requestSubmit();await waitFor(()=>!p.shadow.querySelector('.devver-comment-editor'),'CSP comment did not publish');
+  await waitFor(()=>pins(p).length===1,'CSP comment pin did not appear');pins(p)[0].click();
+  await waitFor(()=>p.shadow.querySelector('[data-saved-capture] canvas[data-preview-state="ready"]'),'Saved CSP preview failed');
+  const saved=p.shadow.querySelector('[data-saved-capture] canvas');
+  assert(currentThumbnail.width===0&&saved.width>0,'Publishing releases the draft surface and renders the stored attachment under CSP');
+  p.shadow.querySelector('[data-saved-capture] button').click();await waitFor(()=>p.shadow.querySelector('[data-saved-capture]').hidden,'CSP deletion failed');
+  assert(saved.width===0&&objectURLs===0&&violations.length===0,'Import, review, persistence and deletion create no image URLs or CSP violations');
+  p.close();
+
+  const delayed=[];let openBitmaps=0;
+  p=await preview({beforeLoad(win) {
+    const create=win.createImageBitmap.bind(win);
+    win.createImageBitmap=async (...args)=>{
+      const bitmap=await create(...args);openBitmaps++;
+      const close=bitmap.close.bind(bitmap);let closed=false;
+      bitmap.close=()=>{if(!closed){closed=true;openBitmaps--;}close();};
+      if(args[1]?.resizeWidth) return new Promise(resolve=>delayed.push(()=>resolve(bitmap)));
+      return bitmap;
+    };
+  }});editor();await importFile(await imageFile());await accept(false);
+  await waitFor(()=>delayed.length>0,'Preview decoding was not delayed');
+  const pending=p.shadow.querySelector('.devver-capture-thumbnail canvas');
+  p.shadow.querySelector('[data-capture="remove"]').click();
+  for(const resolve of delayed)resolve();await sleep(30);
+  assert(openBitmaps===0&&pending.width===0&&pending.height===0&&!pending.isConnected,'A late decoder releases its bitmap without repainting a removed attachment');
+  p.close();
+
+  let readPixels=0;
+  p=await preview({beforeLoad(win) {
+    const read=win.CanvasRenderingContext2D.prototype.getImageData;
+    win.CanvasRenderingContext2D.prototype.getImageData=function(...args){readPixels+=args[2]*args[3];return read.apply(this,args);};
+  }});editor();
+  const canvas=await importFile(await imageFile(1000));const context=canvas.getContext('2d');
+  const original=context.getImageData(0,0,1000,1000).data;
+  p.shadow.querySelector('[data-action="blur"]').click();
+  const work=[],durations=[];
+  for(let i=0;i<8;i++) {const before=readPixels,start=performance.now();drag(canvas);work.push(readPixels-before);durations.push(Math.round(performance.now()-start));}
+  const blurred=context.getImageData(0,0,1000,1000).data;
+  assert(Math.max(...work)<=Math.min(...work)*1.05,'Adding a blur performs constant pixel work regardless of existing masks');
+  for(let i=0;i<8;i++)p.shadow.querySelector('[data-action="undo"]').click();
+  assert(samePixels(context.getImageData(0,0,1000,1000).data,original)&&p.shadow.querySelector('[data-action="undo"]').disabled,'Undo restores every original pixel even after the bounded patch cache evicts old entries');
+  for(let i=0;i<8;i++)p.shadow.querySelector('[data-action="redo"]').click();
+  assert(samePixels(context.getImageData(0,0,1000,1000).data,blurred),'Redo restores the exact flattened result across cached and rebuilt history');
+  const before=readPixels,start=performance.now();p.shadow.querySelector('[data-action="use"]').click();
+  const validation=Math.round(performance.now()-start);
+  assert(readPixels===before,'Validation encodes the committed image without recalculating any mask');
+  out.textContent+='\nBlur timings (ms): '+JSON.stringify(durations)+'; synchronous validation: '+validation;
+  await waitFor(()=>!p.shadow.querySelector('.devver-capture-review'),'Performance review did not finish');p.close();
+
+  const external=new URL(bundle.href);external.hostname=location.hostname==='localhost'?'127.0.0.1':'localhost';
+  p=await preview({bundle:external.href});editor();p.shadow.querySelector('[data-capture="take"]').click();
+  const selection=p.shadow.querySelector('.devver-page-selection');
+  pointer(selection,'pointerdown',1,60,170);pointer(selection,'pointerup',1,160,270);p.shadow.querySelector('[data-selection="use"]').click();
+  await waitFor(()=>p.shadow.querySelector('.devver-capture-review canvas'),'External SDK capture did not render');
+  const captured=p.shadow.querySelector('.devver-capture-review canvas');
+  const color=captured.getContext('2d').getImageData(captured.width/2,captured.height/2,1,1).data;
+  assert(new URL(p.doc.querySelector('[data-devver-renderer]').src).origin===external.origin&&color[0]===224&&color[2]===32,'An external SDK lazily loads its sibling engine and captures the hosting page');
+  p.close();
+  out.textContent+=`\nAll ${checks} checks passed.`;
+} catch(error) {out.textContent+='\nFAIL '+error.stack;p?.close();}
+</script>

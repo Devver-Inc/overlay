@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build && node scripts/fix-iife-global.js && cp dist/devver-overlay.iife.js public/devver-overlay.iife.js",
+    "build": "tsc && vite build && node scripts/fix-iife-global.js && cp dist/devver-overlay.iife.js public/devver-overlay.iife.js && node scripts/build-capture.js",
     "preview": "vite preview"
   },
   "keywords": [
@@ -24,5 +24,8 @@
   },
   "files": [
     "dist"
-  ]
+  ],
+  "dependencies": {
+    "html2canvas-pro": "2.6.6"
+  }
 }

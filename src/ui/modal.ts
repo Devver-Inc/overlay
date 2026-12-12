@@ -15,6 +15,8 @@ export class Modal {
   private readonly container: HTMLElement | ShadowRoot;
   private closeTimer: ReturnType<typeof setTimeout> | undefined;
   private frame = 0;
+  private revision = 0;
+  private destroying = false;
 
   constructor(container: HTMLElement | ShadowRoot) {
     this.container = container;
@@ -24,6 +26,12 @@ export class Modal {
    * Show the modal with given options
    */
   public show(options: OverlayOptions = {}): void {
+    if (this.destroying) return;
+    const revision = ++this.revision;
+    // Release resources owned by the previous content before replacing options.
+    if (this.overlay) this.closeImmediate();
+    // onClose may call show/destroy. The newer operation owns the modal.
+    if (revision !== this.revision) return;
     this.options = {
       title: options.title || "",
       content: options.content || "",
@@ -36,11 +44,6 @@ export class Modal {
       showBackdrop: options.showBackdrop ?? true,
     };
 
-    // Close existing modal if open
-    if (this.overlay) {
-      this.closeImmediate();
-    }
-
     this.createOverlay();
   }
 
@@ -50,6 +53,7 @@ export class Modal {
   public close(): void {
     if (!this.overlay) return;
     clearTimeout(this.closeTimer);
+    cancelAnimationFrame(this.frame);
 
     const overlayToRemove = this.overlay;
     overlayToRemove.classList.remove("devver-overlay-active");
@@ -58,7 +62,9 @@ export class Modal {
       overlayToRemove.remove();
       if (this.overlay === overlayToRemove) {
         this.overlay = null;
-        this.options.onClose?.();
+        const onClose = this.options.onClose;
+        this.options.onClose = undefined;
+        onClose?.();
       }
     }, 300);
   }
@@ -72,6 +78,9 @@ export class Modal {
     if (this.overlay) {
       this.overlay.remove();
       this.overlay = null;
+      const onClose = this.options.onClose;
+      this.options.onClose = undefined;
+      onClose?.();
     }
   }
 
@@ -83,7 +92,11 @@ export class Modal {
   }
 
   public destroy(): void {
-    this.closeImmediate();
+    if (this.destroying) return;
+    this.revision++;
+    this.destroying = true;
+    try { this.closeImmediate(); }
+    finally { this.destroying = false; }
   }
 
   /**

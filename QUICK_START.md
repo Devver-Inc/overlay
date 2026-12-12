@@ -2,6 +2,12 @@
 
 Guide rapide pour intégrer le widget de commentaires Devver.
 
+Pour la branche `feat/overlay-comment-screenshots`, consulter aussi
+l’[état de réalisation et le travail restant](docs/comment-attachments-status.md)
+et le [contrat backend proposé](docs/comment-attachments-api.md). Les captures
+et images fonctionnent actuellement avec un stockage local ; le multipart au
+clic Publier décrit par le contrat reste à implémenter.
+
 ## Installation (1 ligne)
 
 ```html
@@ -82,6 +88,34 @@ Une barre d'outils apparaît en bas avec 3 boutons :
 ---
 
 ## API JavaScript
+
+### Essayer les captures et imports de cette branche
+
+Utiliser Node.js 24 ou supérieur pour le build, conformément au prérequis déclaré
+par la dépendance `html2canvas-pro@2.6.6`.
+
+```bash
+npm ci
+npm run build
+python3 -m http.server 4187 --bind 127.0.0.1
+```
+
+Ouvrir [la démo locale](http://127.0.0.1:4187/example-screenshots.html), activer le
+mode commentaire puis cliquer sur la carte. La démo active les captures avec :
+
+```javascript
+DevverOverlay.configureScreenshots({ enabled: true });
+```
+
+Capturer/importer, vérifier et flouter une image l’ajoute au brouillon. Jusqu’à
+10 images peuvent être jointes. Actuellement, Publier crée le commentaire puis
+enregistre ses images dans IndexedDB, sans upload. La cible documentée est un
+envoi unique commentaire + images au clic Publier.
+
+Le build produit le SDK principal et `public/devver-capture.iife.js`, chargé à la
+première capture confirmée. Publier ces fichiers et la licence ensemble sous la
+même référence Git. Le backend garde une seule URL de SDK à injecter ; l’activation
+des captures dans le contexte automatique de la preview reste à brancher.
 
 ### Activer le mode commentaire
 
@@ -204,10 +238,17 @@ Le fichier est servi gratuitement via [jsDelivr](https://www.jsdelivr.com/) depu
 
 ## Compatibilité
 
-✅ Chrome, Firefox, Safari, Edge (versions récentes)  
-✅ Mobile (iOS, Android)  
-✅ Zéro dépendance  
-✅ ~14 KB gzippé
+- Cible : Chrome, Firefox, Safari et Edge récents, souris et tactile. La validation
+  sur appareils mobiles réels et sur une preview déployée reste à effectuer pour
+  les fonctions ajoutées dans cette branche.
+- Le décodage des images requiert `createImageBitmap`. Les aperçus sur canvas
+  n’exigent pas d’autoriser `blob:` ou `data:` dans `img-src` ; les autres règles
+  CSP nécessaires au SDK et au moteur restent applicables.
+- Aucune installation de dépendance dans la page hôte : le moteur embarque
+  `html2canvas-pro`, construit lors de la publication des assets.
+- Build local observé : environ **29 Ko gzip** pour le SDK et **69 Ko gzip** pour
+  le moteur de capture chargé à la demande. Ces tailles évolueront avec le code.
+- [145 vérifications locales et leurs limites](docs/comment-attachments-status.md#validation-réalisée).
 
 ---
 

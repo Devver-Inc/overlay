@@ -52,6 +52,7 @@ const devverOverlay = new DevverOverlay();
  * Accessible via `window.DevverOverlay` or `DevverOverlay`
  */
 const api: DevverOverlayAPI = {
+  configureScreenshots: (config) => devverOverlay.configureScreenshots(config),
   refreshPositions: () => devverOverlay.refreshPositions(),
   destroy: () => devverOverlay.destroy(),
   /**
@@ -184,4 +185,5 @@ export type {
   CommentApiConfig,
   CommentItem,
   DevverOverlayAPI,
+  ScreenshotConfig,
 } from "./types";
