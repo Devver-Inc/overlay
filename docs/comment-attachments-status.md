@@ -106,8 +106,8 @@ Le backend/deploy-agent conserve **un seul point d’entrée externe** à inject
 | `public/devver-overlay.iife.js` | Construit | Au chargement de la page ; interface, commentaires, authentification, galeries. |
 | `public/devver-capture.iife.js` | Construit | Par le SDK à la première capture confirmée ; inutile pour un simple import. |
 | `public/devver-capture.LICENSE.txt` | Construit | Licence de la dépendance embarquée, à publier avec les scripts. |
-| `public/devver-recorder.iife.js` | Non implémenté | Prévu au démarrage explicite d’un enregistrement DOM. |
-| `public/devver-player.iife.js` | Non implémenté | Prévu à l’ouverture d’un replay dans l’overlay ou l’application Devver. |
+| `public/devver-recorder.iife.js` | Prototype sur `feat/overlay-dom-replay` | Au démarrage explicite d’un enregistrement DOM. |
+| `public/devver-player.iife.js` | Prototype sur `feat/overlay-dom-replay` | À l’ouverture du replay dans l’overlay ; adaptateur pour l’application Devver à réaliser. |
 
 `npm run build` construit le SDK, le moteur et la licence dans `dist/` et copie
 les fichiers distribuables dans `public/`. Le script de build du moteur existe ;
@@ -175,10 +175,20 @@ jointes ou des futurs modules.
   jointes, politique d’accès explicite. La connexion GitHub est une dépendance
   externe encore attendue ; aucune image ne doit être annoncée comme disponible
   dans une issue avant confirmation du backend.
-- [ ] Replay DOM : prototype déclenché explicitement, données sensibles masquées
-  avant collecte, limites documentées, lecture dans l’overlay et dans Devver.
-  Enregistreur, lecteur et format serveur restent à implémenter. Le flou d’un
-  JPEG ne protège pas les données d’un enregistrement DOM.
+- [x] [Prototype local de replay DOM](dom-replay-prototype.md) sur
+  `feat/overlay-dom-replay` : choix avant capture entre contenu sans masquage
+  (textes, saisies et zones privées inclus) avec avertissement, ou textes et saisies
+  masqués avec exclusion des zones privées ; limites et lecture dans
+  l’overlay. Un replay peut maintenant être joint au brouillon ou à un commentaire
+  existant, conservé dans IndexedDB et relu depuis le commentaire après rechargement.
+  La reprise après un échec local ne republie pas le commentaire. Le transport
+  serveur et la lecture dans l’application Devver restent à réaliser. Le flou d’un JPEG ne protège pas
+  les données d’un enregistrement DOM.
+- [x] Corrections de la review replay : l’échec du replay ne bloque plus les images ;
+  les champs sont figés pendant l’envoi puis déverrouillés si rien n’a été publié ;
+  la déconnexion ferme les brouillons et invalide les réponses tardives ; les replays
+  aux métadonnées incompatibles restent supprimables. Voir les
+  [23 vérifications dédiées](../tests/replay-error-recovery.html).
 
 Le stockage local ne migre pas automatiquement vers le serveur. Une éventuelle
 reprise des anciennes images nécessitera un parcours explicite d’envoi.
@@ -210,7 +220,8 @@ upload ; ce n’est pas un engagement de performance sur tous les appareils.
 
 Un essai manuel a également vérifié la sélection, le flou, Annuler/Rétablir et
 l’aperçu. Les tests de transport backend, l’envoi GitHub et le replay DOM ne font
-pas partie de ces 145 vérifications.
+pas partie de ces 145 vérifications historiques. La validation actuelle du replay
+et de ses pièces jointes est détaillée dans [la note replay](dom-replay-prototype.md).
 
 ## Fichiers à reprendre pour l’intégration
 

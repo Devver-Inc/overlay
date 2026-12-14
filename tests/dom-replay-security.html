@@ -1,0 +1,126 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>DOM replay reader security</title>
+<h1>DOM replay reader security</h1>
+<pre id="results" role="status">Running...</pre>
+<script type="module">
+const {openPreview, waitFor, sleep} = await import('./overlay-test-utils.js?run=' + crypto.randomUUID());
+const out = document.querySelector('#results');
+let checks = 0, p, current;
+function assert(value, message) { if (!value) throw new Error(message); out.textContent += `\nPASS ${++checks}: ${message}`; }
+async function gzip(text) {
+  return new Blob([await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()], {type:'application/gzip'});
+}
+try {
+  p = await openPreview('<button>Test</button>');
+  p.win.DevverOverlay.configureReplay({enabled:true});
+  await p.win.DevverOverlay.startReplayRecording({maskTexts:true});
+  await sleep(30);
+  const draft = await p.win.DevverOverlay.stopReplayRecording();
+  await waitFor(() => p.shadow.querySelector('[data-replay-state="ready"]'), 'Initial player did not load');
+  const source = p.shadow.querySelector('.devver-replay-player').srcdoc;
+  const valid = JSON.parse(await new Response(draft.blob.stream().pipeThrough(new DecompressionStream('gzip'))).text());
+  p.close(); p = undefined;
+  async function boot(blob) {
+    const frame = document.createElement('iframe');
+    frame.setAttribute('sandbox','allow-scripts allow-same-origin');
+    frame.srcdoc = source;
+    let response, port;
+    const initialize = event => {
+      if (event.source !== frame.contentWindow || event.data?.type !== 'devver-replay-ready') return;
+      const channel = new MessageChannel(); port = channel.port1;
+      port.onmessage = event => { if (event.data.type === 'state') response = event.data; };
+      frame.contentWindow.postMessage({type:'devver-replay-init', protocol:event.data.protocol, blob}, '*', [channel.port2]);
+      window.removeEventListener('message', initialize);
+    };
+    window.addEventListener('message',initialize);
+    document.body.append(frame);
+    const close = () => { window.removeEventListener('message',initialize); port?.close(); frame.remove(); };
+    current = {frame,close};
+    await waitFor(() => response?.state === 'ready' || response?.state === 'error', 'Reader did not return a bounded result');
+    return {...current,response};
+  }
+  let reader = await boot(draft.blob);
+  assert(reader.response.state === 'ready', 'The standalone reader accepts a valid versioned replay without a live recording');
+  reader.close();
+
+  const malicious = structuredClone(valid);
+  const findBody = node => node.tagName === 'body' ? node : (node.childNodes ?? []).map(findBody).find(Boolean);
+  findBody(malicious.events.find(event=>event.type===2).data.node).childNodes.push(
+    {type:2,id:900001,tagName:'script',attributes:{},childNodes:[{type:3,id:900002,textContent:'top.__REPLAY_ACTIVE_CONTENT__=true'}]},
+    {type:2,id:900003,tagName:'iframe',attributes:{srcdoc:'<script>top.__REPLAY_ACTIVE_CONTENT__=true<\/script>'},childNodes:[]},
+    {type:2,id:900004,tagName:'button',attributes:{onclick:'top.__REPLAY_ACTIVE_CONTENT__=true',formaction:'https://example.invalid/leak'},childNodes:[]}
+  );
+  window.__REPLAY_ACTIVE_CONTENT__ = false;
+  reader = await boot(await gzip(JSON.stringify(malicious)));
+  assert(reader.response.state === 'ready', 'Untrusted active DOM is sanitized before reconstruction');
+  const replayDoc = reader.frame.contentDocument.querySelector('#stage iframe').contentDocument;
+  assert(!replayDoc.querySelector('script,iframe,[onclick],[srcdoc],[formaction]') && !window.__REPLAY_ACTIVE_CONTENT__, 'Scripts, nested documents and executable attributes never reach the reconstructed DOM');
+  const injected = replayDoc.createElement('script'); injected.textContent = 'top.__REPLAY_ACTIVE_CONTENT__=true'; replayDoc.body.append(injected);
+  await sleep(50);
+  assert(!window.__REPLAY_ACTIVE_CONTENT__, 'The replay sandbox blocks script execution even after reconstruction');
+  reader.close();
+
+  const visible = structuredClone(valid);
+  visible.privacy = 'visible-text-v1';
+  const visibleBody = findBody(visible.events.find(event=>event.type===2).data.node);
+  visibleBody.childNodes.push(...structuredClone(findBody(malicious.events.find(event=>event.type===2).data.node).childNodes.slice(-3)));
+  visibleBody.childNodes.push(
+    {type:2,id:910001,tagName:'p',attributes:{},childNodes:[{type:3,id:910002,textContent:'PUBLIC_READER_CONTEXT'}]},
+    {type:2,id:910003,tagName:'textarea',attributes:{value:'FIELD_SECRET_READER'},childNodes:[{type:3,id:910004,textContent:'FIELD_SECRET_READER'}]},
+    {type:2,id:910005,tagName:'div',attributes:{contenteditable:'true'},childNodes:[{type:3,id:910006,textContent:'FIELD_SECRET_READER'}]}
+  );
+  const timestamp = visible.events.at(-1).timestamp;
+  visible.events.push({type:3,timestamp,data:{source:0,texts:[{id:910006,value:'FIELD_SECRET_READER_changed'}],attributes:[{id:910003,attributes:{value:'FIELD_SECRET_READER_changed'}}],removes:[],adds:[
+    {parentId:910007,nextId:null,node:{type:3,id:910008,textContent:'FIELD_SECRET_READER_added'}},
+    {parentId:visibleBody.id,nextId:null,node:{type:2,id:910007,tagName:'textarea',attributes:{},childNodes:[]}}
+  ]}});
+  reader = await boot(await gzip(JSON.stringify(visible)));
+  assert(reader.response.state === 'ready', 'Legacy visible-text files remain readable with their original policy');
+  let visibleReplay = reader.frame.contentDocument.querySelector('#stage iframe').contentDocument;
+  assert(visibleReplay.body.textContent.includes('PUBLIC_READER_CONTEXT') && !visibleReplay.documentElement.outerHTML.includes('FIELD_SECRET_READER'), 'The visible reader preserves ordinary text while independently masking hostile raw field and editable values');
+  assert(!visibleReplay.querySelector('script,iframe,[onclick],[srcdoc],[formaction]') && !window.__REPLAY_ACTIVE_CONTENT__, 'Choosing visible texts never relaxes executable-content filtering or sandbox isolation');
+  const seek = reader.frame.contentDocument.querySelector('#seek');
+  seek.value = '1000'; seek.dispatchEvent(new reader.frame.contentWindow.Event('input',{bubbles:true}));
+  await sleep(80);
+  assert(!visibleReplay.documentElement.outerHTML.includes('FIELD_SECRET_READER'), 'Field mutations and child-before-parent additions stay masked during visible playback');
+  reader.close();
+  const unmasked = structuredClone(visible); unmasked.privacy = 'unmasked-v1';
+  reader = await boot(await gzip(JSON.stringify(unmasked)));
+  assert(reader.response.state === 'ready', 'Unmasked recordings are accepted with an explicit versioned policy');
+  const unmaskedDoc = reader.frame.contentDocument.querySelector('#stage iframe').contentDocument;
+  assert(unmaskedDoc.querySelector('textarea').value === 'FIELD_SECRET_READER' && unmaskedDoc.body.textContent.includes('FIELD_SECRET_READER'), 'Unmasked playback retains original field and editable values');
+  assert(!unmaskedDoc.querySelector('script,iframe,[onclick],[srcdoc],[formaction]') && !window.__REPLAY_ACTIVE_CONTENT__, 'Unmasked data never enables execution of the recorded application scripts');
+  const unmaskedSeek = reader.frame.contentDocument.querySelector('#seek');
+  unmaskedSeek.value = '1000'; unmaskedSeek.dispatchEvent(new reader.frame.contentWindow.Event('input',{bubbles:true}));
+  await sleep(80);
+  const afterSeek = reader.frame.contentDocument.querySelector('#stage iframe').contentDocument;
+  assert(afterSeek.querySelector('textarea').value === 'FIELD_SECRET_READER_changed' && afterSeek.body.textContent.includes('FIELD_SECRET_READER_changed') && afterSeek.body.textContent.includes('FIELD_SECRET_READER_added'), 'Unmasked field and editable mutations and child-before-parent additions stay readable at the final timestamp');
+  reader.close();
+  const legacy = structuredClone(visible); legacy.privacy = 'strict-v1';
+  reader = await boot(await gzip(JSON.stringify(legacy)));
+  assert(reader.response.state === 'ready' && !reader.frame.contentDocument.querySelector('#stage iframe').contentDocument.body.textContent.includes('PUBLIC_READER_CONTEXT'), 'Existing strict-v1 files remain compatible and are never interpreted as visible-text recordings');
+  reader.close();
+  reader = await boot(await gzip(JSON.stringify({...valid,privacy:'unknown-policy'})));
+  assert(reader.response.state === 'error' && !reader.frame.contentDocument.querySelector('#stage iframe'), 'Unknown privacy policies are rejected before reconstruction');
+  reader.close();
+  const missingPrivacy = structuredClone(valid); delete missingPrivacy.privacy;
+  reader = await boot(await gzip(JSON.stringify(missingPrivacy)));
+  assert(reader.response.state === 'error', 'A missing privacy policy never silently defaults to visible text');
+  reader.close();
+
+  reader = await boot(await gzip(JSON.stringify({...valid,schema:'unsupported/v99'})));
+  assert(reader.response.state === 'error' && !reader.frame.contentDocument.querySelector('#stage iframe'), 'Unknown schemas are rejected before creating a replay document');
+  reader.close();
+  reader = await boot(new Blob(['not a replay'],{type:'image/jpeg'}));
+  assert(reader.response.state === 'error', 'Image or arbitrary file MIME types cannot be read as a DOM replay');
+  reader.close();
+  reader = await boot(await gzip('x'.repeat(10*1024*1024+1)));
+  assert(reader.response.state === 'error' && reader.response.detail.includes('limite'), 'A compressed expansion beyond 10 MiB is cancelled by the streaming decoder');
+  reader.close();
+  reader = await boot(new Blob([new Uint8Array(5*1024*1024+1)],{type:'application/gzip'}));
+  assert(reader.response.state === 'error' && !reader.frame.contentDocument.querySelector('#stage iframe'), 'Compressed files beyond 5 MiB are rejected before decompression');
+  reader.close();
+  out.textContent += `\nAll ${checks} checks passed.`;
+} catch (error) { out.textContent += '\nFAIL ' + error.stack; p?.close(); current?.close(); throw error; }
+</script>

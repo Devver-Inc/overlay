@@ -345,3 +345,23 @@ de preview autorisées. Exposer `Retry-After` pour qu’il soit lisible par le S
 Le replay ajoutera un format versionné et des limites propres après son prototype.
 Il pourra utiliser la même publication au clic Publier et le même stockage de
 pièces jointes, mais il n’est pas accepté par cette v1 image.
+
+
+## Replay DOM : état local de la branche
+
+Le [prototype DOM](dom-replay-prototype.md) permet désormais de joindre un fichier
+versionné à un commentaire et de le lire depuis ce commentaire, via un sidecar
+IndexedDB séparé des JPEG. Cela ne modifie aucun endpoint, manifeste ou format JSON
+de la v1 ci-dessus. L’ajout à un commentaire existant est uniquement local.
+
+L’extension backend devra définir `kind: "dom_replay"`, le MIME `application/gzip`,
+le schéma `devver-dom-replay/v1`, la version du moteur, le mode de masquage,
+la durée, le nombre d’événements et les tailles compressée/décompressée. Elle devra
+valider ces informations contre le fichier et borner la décompression avant JSON.parse.
+Les nouvelles captures produisent `privacy: "strict-v1"` ou `"unmasked-v1"` ; le
+lecteur sait également ouvrir les anciens `"visible-text-v1"`. Le mode doit rester
+lié au fichier et ne pas dépendre du dernier choix de l’interface.
+
+Le Blob et ces métadonnées sont déjà séparés du DOM vivant par `ReplayDraft` ;
+`ReplayStore` est le point à remplacer par le transport distant. Aucun envoi de
+replay, partage de fichier ou lien GitHub n’est simulé comme une réussite serveur.

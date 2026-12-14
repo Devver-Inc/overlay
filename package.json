@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build && node scripts/fix-iife-global.js && cp dist/devver-overlay.iife.js public/devver-overlay.iife.js && node scripts/build-capture.js",
+    "build": "tsc && vite build && node scripts/fix-iife-global.js && cp dist/devver-overlay.iife.js public/devver-overlay.iife.js && node scripts/build-capture.js && node scripts/build-replay.js",
     "preview": "vite preview"
   },
   "keywords": [
@@ -26,6 +26,8 @@
     "dist"
   ],
   "dependencies": {
+    "@rrweb/record": "2.4.0",
+    "@rrweb/replay": "2.4.0",
     "html2canvas-pro": "2.6.6"
   }
 }
