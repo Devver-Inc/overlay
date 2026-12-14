@@ -1,0 +1,214 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Comment DOM replay attachments</title>
+<h1>Comment DOM replay attachments</h1>
+<pre id="results" role="status">Running...</pre>
+<script type="module">
+const {openPreview, waitFor, sleep, pins} = await import('./overlay-test-utils.js?run=' + crypto.randomUUID());
+const out = document.querySelector('#results');
+let checks = 0, p;
+const assert = (value, message) => { if (!value) throw new Error(message); out.textContent += `\nPASS ${++checks}: ${message}`; };
+const html = '<button id="target" style="margin:20px">Annoter</button><button id="action">Ouvrir les détails</button><p id="result">Avant</p><input value="LOCAL_REPLAY_FIELD">';
+const query = selector => p.shadow.querySelector(selector);
+const scope = project => JSON.stringify(['api','https://example.invalid/api',project,null,null]);
+function place(text = 'Commentaire avec replay') {
+  p.win.DevverOverlay.enableComments();
+  const target = p.doc.querySelector('#target'), rect = target.getBoundingClientRect();
+  target.dispatchEvent(new p.win.MouseEvent('click',{clientX:rect.left+rect.width/2,clientY:rect.top+rect.height/2,bubbles:true,composed:true,cancelable:true}));
+  query('textarea').value = text;
+}
+async function record(maskTexts = false) {
+  p.doc.querySelector('#action').onclick = () => { p.doc.querySelector('#result').textContent = 'Après le clic enregistré'; };
+  await p.win.DevverOverlay.startReplayRecording({maskTexts});
+  p.doc.querySelector('#action').click();
+  await sleep(40);
+  const draft = await p.win.DevverOverlay.stopReplayRecording();
+  await waitFor(() => query('[data-replay-state="ready"]'), 'Review did not load');
+  return draft;
+}
+async function stored(commentId, replayScope, update) {
+  return new Promise((resolve,reject) => {
+    const request = p.win.indexedDB.open('devver-overlay-replays',1);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const database = request.result, tx = database.transaction('replays',update?'readwrite':'readonly');
+      const store = tx.objectStore('replays'), read = store.get([replayScope,commentId]);
+      read.onsuccess = () => { if(update && read.result) store.put(update(read.result)); };
+      tx.oncomplete = () => { database.close(); resolve(read.result); };
+      tx.onerror = () => { database.close(); reject(tx.error); };
+    };
+  });
+}
+async function publish() {
+  query('.devver-comment-editor form').requestSubmit();
+  await waitFor(() => !query('.devver-comment-editor'), 'Editor did not finish publication');
+  return p.win.DevverOverlay.listComments().at(-1);
+}
+async function openSaved(index = 0) {
+  await waitFor(() => pins(p).length > index, 'Comment pin did not render');
+  pins(p)[index].click();
+  await waitFor(() => query('[data-saved-replay]') && !query('[data-saved-replay]').hidden, 'Saved replay section did not load');
+}
+async function readSaved() {
+  query('[data-saved-replay-action="read"]').click();
+  await waitFor(() => query('[data-replay-state="ready"]') || query('[data-replay-state="error"]'), 'Saved reader did not answer');
+}
+async function addImage() {
+  const canvas = p.doc.createElement('canvas'); canvas.width=80; canvas.height=40;
+  canvas.getContext('2d').fillRect(0,0,80,40);
+  const blob = await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+  const transfer = new p.win.DataTransfer(); transfer.items.add(new p.win.File([blob],'image.png',{type:'image/png'}));
+  const input = query('[data-capture="file"]'); input.files = transfer.files; input.dispatchEvent(new p.win.Event('change',{bubbles:true}));
+  await waitFor(() => query('[data-action="use"]'), 'Image review did not open');
+  query('[data-action="use"]').click();
+  await waitFor(() => !query('.devver-capture-review') && !query('button[type=submit]').disabled, 'Image review did not close');
+}
+try {
+  p = await openPreview(html,{local:true});
+  place();
+  assert(!query('[data-comment-replay]'), 'Replay attachment controls remain opt-in');
+  p.win.DevverOverlay.configureReplay({enabled:true});
+  const draft = await record();
+  assert(query('[data-replay-attach]') && !query('[data-replay-attach]').hidden, 'The recorded replay can be joined directly from its review');
+  query('[data-replay-attach]').click();
+  assert(p.doc.body.classList.contains('devver-comment-mode') && !query('.devver-replay-dialog'), 'Joining from review enters comment placement on the tested page');
+  place();
+  assert(!query('[data-comment-replay="read"]').hidden && query('[data-comment-replay-summary]').textContent.includes('Replay joint'), 'The placed comment draft includes the selected replay');
+  query('[data-comment-replay="read"]').click();
+  await waitFor(() => query('[data-replay-state="ready"]'), 'Draft replay did not load');
+  assert(!query('[data-replay-attach]') && !query('[data-replay-discard]'), 'Draft attachment playback does not expose recording or global-draft deletion controls');
+  query('[data-replay-close]').click();
+  assert(query('textarea').value === 'Commentaire avec replay' && p.shadow.activeElement === query('[data-comment-replay="read"]'), 'Closing draft playback preserves the comment and restores focus');
+  const first = await publish(), localScope = JSON.stringify(['local',null,null,null,null]);
+  const saved = await stored(first.id,localScope);
+  assert(saved?.replay.blob.size === draft.blob.size && saved.replay.privacy === 'unmasked-v1', 'Publishing stores the versioned replay blob under the comment ID and scope');
+  assert(!p.win.DevverOverlay.getReplayDraft(), 'Publication releases the consumed recording draft');
+  await openSaved(); await readSaved();
+  assert(query('[data-replay-state="ready"]'), 'The published comment opens its own replay in the tested page');
+  const reader = query('.devver-replay-player'), seek = reader.contentDocument.querySelector('#seek');
+  seek.value='1000'; seek.dispatchEvent(new reader.contentWindow.Event('input',{bubbles:true}));
+  await waitFor(() => reader.contentDocument.querySelector('#stage iframe').contentDocument.body.textContent.includes('Après le clic enregistré'), 'Saved DOM mutation did not replay');
+  assert(reader.contentDocument.querySelector('#stage iframe').contentDocument.querySelector('input').value === 'LOCAL_REPLAY_FIELD', 'Saved playback preserves the recorded unmasked field values');
+  query('[data-replay-close]').click();
+  const url = p.win.location.href;
+  p.close(); p = await openPreview(html,{local:true,url});
+  p.win.DevverOverlay.configureReplay({enabled:true});
+  await waitFor(() => pins(p).length === 1, 'Local comment did not survive reload');
+  await openSaved(); await readSaved();
+  assert(query('[data-replay-state="ready"]') && !p.win.DevverOverlay.getReplayDraft() && !p.doc.querySelector('[data-devver-recorder]'), 'After reload a stored comment replay plays without loading or running the recorder');
+  query('[data-replay-close]').click();
+  query('[data-saved-replay-action="remove"]').click();
+  await waitFor(() => query('[data-saved-replay]').hidden, 'Saved replay did not delete');
+  assert(!(await stored(first.id,localScope)) && p.win.DevverOverlay.listComments().length === 1, 'Deleting a replay removes its local blob without deleting the comment');
+  p.close();
+
+  let posts = 0, postedBody;
+  p = await openPreview(html,{beforeLoad(win) {
+    const fetch = win.fetch;
+    win.fetch = (url,options) => { if(options?.method==='POST'){posts++;postedBody=JSON.parse(options.body);} return fetch(url,options); };
+  }});
+  p.win.DevverOverlay.configureReplay({enabled:true}); p.win.DevverOverlay.configureScreenshots({enabled:true});
+  place('Texte à préserver'); await addImage();
+  const editor = query('.devver-comment-editor');
+  query('[data-comment-replay="record"]').click();
+  assert(query('[data-replay-step="options"]') && query('textarea').value === 'Texte à préserver', 'Recording from a comment asks for masking without discarding its text');
+  query('[data-replay-start]').click();
+  await waitFor(() => query('.devver-replay-indicator'), 'Editor recording did not start');
+  assert(editor.hidden, 'The current comment editor is suspended during page recording');
+  p.win.history.pushState({},'','#/replay-route');
+  await sleep(30);
+  await p.win.DevverOverlay.stopReplayRecording();
+  await waitFor(() => query('[data-replay-state="ready"]'), 'Editor recording did not finalize');
+  assert(editor.isConnected && !editor.hidden && query('textarea').value === 'Texte à préserver' && query('[data-capture-count]').textContent==='1/10 images', 'Recording across SPA routes preserves the original comment text and images');
+  query('[data-replay-attach]').click();
+  assert(query('[data-comment-replay-summary]').textContent.includes('Replay joint'), 'Review can attach the new recording to the preserved editor');
+  const attached = p.win.DevverOverlay.getReplayDraft();
+  const put = p.win.IDBObjectStore.prototype.put;
+  let failStorage = true;
+  p.win.IDBObjectStore.prototype.put = function(...args) {
+    if(this.name==='replays' && failStorage) throw new p.win.DOMException('Simulated quota','QuotaExceededError');
+    return put.apply(this,args);
+  };
+  query('form').requestSubmit();
+  await waitFor(() => !query('[data-submit-status]').hidden, 'Replay storage failure was not reported');
+  assert(posts===1 && p.win.DevverOverlay.listComments().length===1 && query('textarea').value==='Texte à préserver' && query('[data-comment-replay-summary]').textContent.includes('Replay joint'), 'A local replay write failure keeps the attachment draft after creating the comment once');
+  assert(query('textarea').readOnly && query('[data-submit-status]').textContent.includes('sans republier'), 'Partial publication explains that the comment exists and locks its already-published text');
+  assert(!postedBody.replay && !postedBody.attachments && !JSON.stringify(postedBody).includes('application/gzip'), 'The existing comment API receives no replay bytes or new attachment fields');
+  failStorage = false;
+  query('form').requestSubmit(); query('form').requestSubmit();
+  await waitFor(() => !query('.devver-comment-editor'), 'Replay retry did not finish');
+  const apiComment = p.win.DevverOverlay.listComments()[0];
+  assert(posts===1 && (await stored(apiComment.id,scope('overlay-tests')))?.replay.blob.size===attached.blob.size, 'Retrying local attachment persistence reuses the saved comment without a duplicate POST');
+  assert(apiComment.pageUrl===p.win.location.href.split('#')[0], 'A comment recorded across SPA routes keeps the page where its anchor was placed');
+  p.win.history.pushState({},'',p.win.location.href.split('#')[0]);
+  await waitFor(() => pins(p).length===1, 'Original comment pin did not return');
+  await openSaved();
+  await waitFor(() => query('[data-saved-capture]') && !query('[data-saved-capture]').hidden, 'Coexisting screenshot was not saved');
+  assert(query('[data-saved-replay-action="read"]') && query('[data-saved-capture] canvas'), 'A single published comment retains both its image gallery and DOM replay');
+  p.win.DevverOverlay.configureComments({projectId:'other-replay-project'});
+  await waitFor(() => pins(p).length===1, 'Other project did not load');
+  pins(p)[0].click(); await sleep(80);
+  assert(!query('[data-saved-replay-action="read"]'), 'The same comment ID in another project cannot read the original local replay');
+  p.win.DevverOverlay.configureComments({projectId:'overlay-tests'});
+  await waitFor(() => pins(p).length===1, 'Original project did not reload');
+  await openSaved();
+  assert(query('[data-saved-replay-action="read"]'), 'Returning to the original project recovers its saved replay');
+  const intact = await stored(apiComment.id,scope('overlay-tests'));
+  await stored(apiComment.id,scope('overlay-tests'), item => ({...item,replay:{...item.replay,blob:new p.win.Blob(['invalid gzip'],{type:'application/gzip'})}}));
+  p.win.DevverOverlay.close(); await sleep(350); await openSaved(); await readSaved();
+  assert(query('[data-replay-state="error"]'), 'A corrupted stored replay reports a bounded playback error without executing content');
+  query('[data-replay-close]').click();
+  await stored(apiComment.id,scope('overlay-tests'), () => intact);
+  const deletion = p.win.IDBObjectStore.prototype.delete;
+  let failDelete=true;
+  p.win.IDBObjectStore.prototype.delete=function(...args){if(this.name==='replays' && failDelete)throw new p.win.DOMException('Simulated delete failure','UnknownError');return deletion.apply(this,args);};
+  query('[data-saved-replay-action="remove"]').click();
+  await waitFor(() => query('[data-saved-replay] [role=status]').textContent.includes('Réessayez'), 'Delete failure did not report an error');
+  assert(query('[data-saved-replay-action="read"]') && (await stored(apiComment.id,scope('overlay-tests'))), 'A failed replay deletion keeps the existing attachment available');
+  failDelete=false; query('[data-saved-replay-action="remove"]').click();
+  await waitFor(() => query('[data-saved-replay]').hidden, 'Delete retry did not finish');
+  assert(!(await stored(apiComment.id,scope('overlay-tests'))), 'Retrying deletion removes only the requested replay');
+  p.close();
+
+  let failAuth=true, attempts=0;
+  p = await openPreview(html,{beforeLoad(win) {
+    const fetch = win.fetch;
+    win.fetch=(url,options)=>{if(options?.method==='POST'){attempts++;if(failAuth)return Promise.resolve(new win.Response('',{status:403}));}return fetch(url,options);};
+  }});
+  p.win.DevverOverlay.configureReplay({enabled:true}); await record(); query('[data-replay-close]').click();
+  place(); query('[data-comment-replay="attach"]').click(); query('form').requestSubmit();
+  await waitFor(() => !query('[data-submit-status]').hidden, 'Rejected publication did not preserve the editor');
+  assert(!query('textarea').readOnly && p.win.DevverOverlay.getReplayDraft() && !query('[data-comment-replay="read"]').hidden && p.comments.length===0, 'A rejected comment POST keeps the editable text and replay without persisting an orphan attachment');
+  failAuth=false;
+  await publish();
+  assert(attempts===2 && p.comments.length===1, 'A retry after access is restored attaches the replay to the single successful comment');
+  await record(); query('[data-replay-close]').click(); await openSaved();
+  query('[data-saved-replay-action="remove"]').click();
+  await waitFor(() => query('[data-saved-replay-action="attach"]'), 'Existing comment did not offer the new recording');
+  query('[data-saved-replay-action="attach"]').click();
+  await waitFor(() => query('[data-saved-replay-action="read"]'), 'Existing comment replay did not attach');
+  assert(p.comments.length===1 && !p.win.DevverOverlay.getReplayDraft(), 'A recording can also be attached to an existing comment without republishing it');
+  p.close();
+
+  p = await openPreview(html,{local:true});
+  p.win.DevverOverlay.configureReplay({enabled:true}); await record(); query('[data-replay-close]').click();
+  place(); query('[data-comment-replay="attach"]').click();
+  query('[data-comment-replay="remove"]').click();
+  assert(query('[data-comment-replay="read"]').hidden && p.win.DevverOverlay.getReplayDraft(), 'Removing a replay from a comment draft keeps the recording available for another attachment');
+  query('[data-comment-replay="attach"]').click();
+  query('.devver-comment-editor-cancel').click();
+  assert(!query('.devver-comment-editor') && p.win.DevverOverlay.listComments().length===0 && p.win.DevverOverlay.getReplayDraft(), 'Cancelling an unpublished comment creates neither a comment nor a saved replay and keeps the recording');
+  place(); query('[data-comment-replay="attach"]').click();
+  const setItem=p.win.Storage.prototype.setItem;
+  let failComment=true;
+  p.win.Storage.prototype.setItem=function(key,...args){if(String(key).startsWith('devver-comments:') && failComment)throw new p.win.DOMException('Simulated storage failure','QuotaExceededError');return setItem.call(this,key,...args);};
+  query('form').requestSubmit();
+  await waitFor(() => !query('[data-submit-status]').hidden, 'Local comment failure was not reported');
+  assert(!query('textarea').readOnly && p.win.DevverOverlay.listComments().length===0 && !query('[data-comment-replay="read"]').hidden, 'A failed local comment write keeps the editable draft and its replay instead of reporting a false publication');
+  failComment=false;
+  const localComment=await publish();
+  assert((await stored(localComment.id,localScope))?.replay && p.win.DevverOverlay.listComments().length===1, 'Retry after local comment storage recovers persists the comment and replay once');
+  p.close();
+  out.textContent += `\nAll ${checks} checks passed.`;
+} catch(error) { out.textContent += '\nFAIL '+error.stack; p?.close(); throw error; }
+</script>

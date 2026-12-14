@@ -107,6 +107,13 @@ mode commentaire puis cliquer sur la carte. La démo active les captures avec :
 DevverOverlay.configureScreenshots({ enabled: true });
 ```
 
+Pour le replay DOM, ouvrir [la démo d’interaction](http://127.0.0.1:4187/example-replay.html).
+Elle active `DevverOverlay.configureReplay({ enabled: true })`. Le parcours et les
+limites du prototype sont décrits dans [la note dédiée](docs/dom-replay-prototype.md).
+Avant chaque capture, choisir le masquage. Par défaut, textes, saisies et zones
+privées sont enregistrés sans masquage, avec un avertissement. Cocher « Masquer
+les textes et les saisies » applique le masquage et exclut les zones privées.
+
 Capturer/importer, vérifier et flouter une image l’ajoute au brouillon. Jusqu’à
 10 images peuvent être jointes. Actuellement, Publier crée le commentaire puis
 enregistre ses images dans IndexedDB, sans upload. La cible documentée est un
@@ -262,3 +269,7 @@ Le fichier est servi gratuitement via [jsDelivr](https://www.jsdelivr.com/) depu
 ---
 
 MIT - Projet Devver
+
+Après vérification du replay, cliquer sur « Joindre à un commentaire », placer le
+commentaire puis Publier. Ouvrir ensuite sa pastille et « Lire le replay ». La pièce
+jointe est conservée localement après rechargement, sans upload backend.

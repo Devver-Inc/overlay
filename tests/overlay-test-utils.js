@@ -65,6 +65,7 @@ export async function openPreview(html, options = {}) {
     script.onload = resolve;
     script.onerror = () => reject(new Error(`Unable to load ${bundle}`));
     script.src = bundle;
+    if (options.nonce) script.nonce = options.nonce;
     doc.body.append(script);
   });
   const shadow = doc.querySelector("#devver-overlay-root").shadowRoot;

@@ -301,6 +301,7 @@ export class CommentService {
       this.localCache.set(pageUrl, comments);
     } catch (error) {
       console.warn("[DevverOverlay] Unable to persist local comments", error);
+      throw new Error("Le commentaire n’a pas pu être enregistré localement.");
     }
   }
 

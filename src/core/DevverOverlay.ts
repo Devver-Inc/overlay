@@ -9,6 +9,9 @@ import type {
   DevverConfig,
   OverlayOptions,
   ScreenshotConfig,
+  ReplayConfig,
+  ReplayDraft,
+  ReplayRecordingOptions,
 } from "../types";
 import { ScreenshotStore, type ScreenshotAttachment } from "../services/screenshotService";
 import {
@@ -26,6 +29,9 @@ import { CommentEditor } from "../ui/commentEditor";
 import { CommentDrawer } from "../ui/commentDrawer";
 import { Modal } from "../ui/modal";
 import { ScreenshotPreview } from "../ui/screenshotPreview";
+import { ReplayController } from "../replay/controller";
+import { ReplayStore, ReplayAttachmentSaveError, InvalidReplayError } from "../replay/store";
+import { replaySummary } from "../replay/summary";
 import { SettingsPanel } from "../ui/settingsPanel";
 import { escapeHtml, isCommentUi } from "../utils/sanitize";
 import {
@@ -120,11 +126,15 @@ export class DevverOverlay {
   private uncertainRoutes = new Set<string>();
   private unavailableAnchors = new Set<string>();
   private commentLoadId = 0;
+  private commentSessionId = 0;
   private destroyed = false;
   private readonly anchorResolver = new AnchorResolver();
   private screenshotsEnabled = false;
   private screenshotRendererUrl: string | undefined;
   private readonly screenshotStore = new ScreenshotStore();
+  private readonly replayController: ReplayController;
+  private readonly replayStore = new ReplayStore();
+  private pendingReplay: ReplayDraft | undefined;
   private readonly layoutTracker: LayoutTracker;
   private stopWatchingUrl = (): void => {};
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
@@ -175,6 +185,26 @@ export class DevverOverlay {
     this.commentEditor = new CommentEditor(this.shadowRoot);
     this.commentDrawer = new CommentDrawer(this.shadowRoot);
     this.settingsPanel = new SettingsPanel(this.shadowRoot);
+    this.replayController = new ReplayController(this.shadowHost, () => {
+      this.pendingReplay = undefined;
+      this.disableCommentModeVisuals();
+      this.commentEditor.setSuspended(true);
+      this.commentDrawer.close();
+      this.settingsPanel.close();
+      this.modal.destroy();
+    }, () => {
+      if (!this.destroyed) {
+        this.commentEditor.setSuspended(this.replayController.busy);
+        this.setToolbarButtons();
+      }
+    }, draft => {
+      if (this.commentEditor.isOpen()) {
+        this.commentEditor.setReplay(draft);
+      } else {
+        this.pendingReplay = draft;
+        this.enableComments();
+      }
+    });
 
     // Get author name from settings or config
     this.authorName = this.settingsPanel.getAuthorName() || this.config.authorName;
@@ -270,8 +300,9 @@ export class DevverOverlay {
     this.anchorResolver.clear();
     this.updatePageComments();
 
-    // Close any open UI
-    this.disableComments();
+    // Keep an editor suspended while its interaction crosses SPA routes.
+    if (this.replayController.busy) this.disableCommentModeVisuals();
+    else this.disableComments();
     this.commentDrawer.close();
     this.settingsPanel.close();
     this.modal.close();
@@ -368,6 +399,13 @@ export class DevverOverlay {
         onClick: () => this.toggleSettings(),
       },
     ];
+
+    if (this.replayController.enabled) buttons.push({
+      id: "replay",
+      icon: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>',
+      label: this.replayController.recording ? "Arrêter l’enregistrement DOM" : "Enregistrer une interaction",
+      onClick: () => { if (this.replayController.busy) void this.replayController.stop(); else this.replayController.open(); },
+    });
 
     if (this.authService.isConfigured()) {
       const isAuthenticated = this.authService.isAuthenticated();
@@ -475,6 +513,8 @@ export class DevverOverlay {
     if (config) {
       this.configureComments(config);
     }
+    if (this.replayController.busy) return;
+    this.replayController.close();
 
     if (this.requiresAuthenticatedComments() && !this.authService.isAuthenticated()) {
       this.requestSignIn();
@@ -519,6 +559,8 @@ export class DevverOverlay {
    */
   public configureComments(config: CommentApiConfig): void {
     if (this.destroyed) return;
+    this.pendingReplay = undefined;
+    this.replayController.clear();
     this.commentLoadId++;
     this.anchorResolver.clear();
     this.disableComments();
@@ -602,6 +644,13 @@ export class DevverOverlay {
   }
 
   public async signOut(): Promise<void> {
+    this.commentSessionId++;
+    this.commentLoadId++;
+    this.pendingReplay = undefined;
+    this.disableComments();
+    this.replayController.clear();
+    this.modal.destroy();
+    this.commentDrawer.close();
     await this.authService.signOut();
     this.clearAuthenticatedAuthorName();
     this.commentService.updateConfig(this.buildCommentServiceConfig());
@@ -822,6 +871,11 @@ export class DevverOverlay {
   private readonly handleEscape = (e: KeyboardEvent): void => {
     if (e.key !== "Escape") return;
 
+    if (this.replayController.visible) {
+      this.replayController.close();
+      return;
+    }
+
     if (this.modal.isOpen()) {
       this.modal.close();
       return;
@@ -862,6 +916,9 @@ export class DevverOverlay {
    */
   private openCommentEditor(clientX: number, clientY: number, anchor: AnchorData): void {
     const requireEmail = this.requiresGuestEmailField();
+    const submission: {comment?: CommentItem; pageUrl: string} = {pageUrl: this.pageUrl};
+    const initialReplay = this.pendingReplay;
+    this.pendingReplay = undefined;
 
     this.commentEditor.open({
       x: clientX,
@@ -872,10 +929,16 @@ export class DevverOverlay {
       screenshots: this.screenshotsEnabled,
       captureHost: this.shadowHost,
       rendererUrl: this.screenshotRendererUrl,
-      onSubmit: async (text, guestEmail, screenshots) => {
+      replay: this.replayController.enabled ? {
+        initial: initialReplay,
+        getDraft: () => this.replayController.getDraft(),
+        onRecord: () => { void this.replayController.start().catch(() => {}); },
+        onRead: (draft, returnFocus) => this.replayController.showAttachment(draft, returnFocus),
+      } : undefined,
+      onSubmit: async (text, guestEmail, screenshots, replay) => {
         // Remove preview pin (will be replaced by real pin after save)
         this.commentLayer.removePreviewPin();
-        await this.saveComment(text, anchor, guestEmail, screenshots);
+        await this.saveComment(text, anchor, guestEmail, screenshots, replay, submission);
       },
       onCancel: () => {
         // Remove preview pin on cancel
@@ -891,14 +954,16 @@ export class DevverOverlay {
   /**
    * Save a new comment
    */
-  private async saveComment(text: string, anchor: AnchorData, guestEmail?: string, screenshots: readonly ScreenshotAttachment[] = []): Promise<void> {
+  private async saveComment(text: string, anchor: AnchorData, guestEmail?: string, screenshots: readonly ScreenshotAttachment[] = [], replay?: ReplayDraft, submission: {comment?: CommentItem; pageUrl?: string} = {}): Promise<void> {
     const context = this.commentConfig;
-    const pageUrl = this.pageUrl;
-    const screenshotScope = this.getScreenshotScope();
+    const sessionId = this.commentSessionId;
+    const current = (): boolean => !this.destroyed && context === this.commentConfig && sessionId === this.commentSessionId;
+    const pageUrl = submission.pageUrl ?? this.pageUrl;
+    const attachmentScope = this.getAttachmentScope();
     try {
       const resolvedGuestEmail =
         guestEmail ?? this.commentConfig.guestEmail ?? this.getAuthenticatedCommentEmail();
-      const comment = await this.commentService.createComment({
+      const comment = submission.comment ?? await this.commentService.createComment({
         text,
         x: anchor.pageX,
         y: anchor.pageY,
@@ -909,23 +974,34 @@ export class DevverOverlay {
         anchorOffsetX: anchor.anchorOffsetX,
         anchorOffsetY: anchor.anchorOffsetY,
       }, this.authorName, resolvedGuestEmail);
+      submission.comment = comment;
 
-      if (this.destroyed || context !== this.commentConfig) return;
+      if (!current()) return;
       if (pageUrl === this.pageUrl) this.anchorResolver.seed(anchor);
       this.setComments([...this.comments, comment]);
       this.scheduleRender();
       this.updateToolbarBadge();
+      let replayFailed = false;
+      let imagesFailed = false;
+      if (replay && this.replayController.enabled) {
+        try {
+          await this.replayStore.put(attachmentScope, comment.id, replay);
+        } catch { replayFailed = true; }
+        if (!current()) return;
+        if (!replayFailed) this.replayController.consumeDraft(replay);
+      }
       if (screenshots.length && this.screenshotsEnabled) {
         try {
-          await this.screenshotStore.put(screenshotScope, comment.id, screenshots);
-        } catch {
-          if (!this.destroyed && context === this.commentConfig) this.showAuthMessage(
-            "Commentaire enregistré", "Le commentaire a été enregistré, mais ses images n’ont pas pu être enregistrées.",
-          );
-        }
+          await this.screenshotStore.put(attachmentScope, comment.id, screenshots);
+        } catch { imagesFailed = true; }
       }
+      if (!current()) return;
+      if (replayFailed) throw new ReplayAttachmentSaveError(imagesFailed ? "failed" : screenshots.length && this.screenshotsEnabled ? "saved" : "none");
+      if (imagesFailed) this.showAuthMessage(
+        "Commentaire enregistré", "Le commentaire a été enregistré, mais ses images n’ont pas pu être enregistrées.",
+      );
     } catch (error) {
-      if (this.destroyed || context !== this.commentConfig) return;
+      if (!current()) return;
       if (error instanceof CommentApiAuthError) {
         if (error.code === "access_denied" && this.requiresAuthenticatedComments()) {
           this.showProjectAccessDeniedMessage();
@@ -1006,6 +1082,7 @@ export class DevverOverlay {
         </div>
         <p style="margin: 0; white-space: pre-wrap;">${escapeHtml(comment.text)}</p>
         ${this.screenshotsEnabled ? '<section class="devver-saved-capture" data-saved-capture hidden></section>' : ""}
+        ${this.replayController.enabled ? '<section class="devver-comment-replay" data-saved-replay hidden></section>' : ""}
         ${uncertainRoute
           ? '<p>La page d’origine de ce commentaire est à confirmer.</p><button type="button" data-devver-bind-route>Afficher sur cette page</button><p>Ce choix est enregistré dans ce navigateur.</p>'
           : this.unavailableAnchors.has(comment.id) ? '<p style="margin-top:8px;">Élément introuvable. Position enregistrée utilisée.</p>' : ""}
@@ -1026,12 +1103,12 @@ export class DevverOverlay {
       },
     });
     const captureSection = this.shadowRoot.querySelector<HTMLElement>("[data-saved-capture]");
-    const scope = this.getScreenshotScope();
+    const scope = this.getAttachmentScope();
     if (captureSection) void this.screenshotStore.get(scope, comment.id).then((stored) => {
-      if (!captureSection.isConnected || scope !== this.getScreenshotScope()) return;
+      if (!captureSection.isConnected || scope !== this.getAttachmentScope()) return;
       let captures = stored;
       const render = (): void => {
-        if (!captureSection.isConnected || scope !== this.getScreenshotScope()) return;
+        if (!captureSection.isConnected || scope !== this.getAttachmentScope()) return;
         const note = document.createElement("p");
         note.textContent = captures.length === 1
           ? "1 image jointe au commentaire."
@@ -1070,6 +1147,51 @@ export class DevverOverlay {
       };
       render();
     }, () => {});
+    const replaySection = this.shadowRoot.querySelector<HTMLElement>("[data-saved-replay]");
+    if (replaySection) {
+      const current = (): boolean => replaySection.isConnected && scope === this.getAttachmentScope() && !this.destroyed;
+      const render = (replay?: ReplayDraft, invalid = false): void => {
+        if (!current()) return;
+        const available = this.replayController.getDraft();
+        replaySection.hidden = !replay && !available && !invalid;
+        const note = document.createElement("p");
+        note.textContent = invalid ? "Ce replay est incompatible ou endommagé. Vous pouvez le supprimer." : replay ? `Replay joint · ${replaySummary(replay)}` : "";
+        const status = document.createElement("p"); status.setAttribute("role", "status");
+        const actions = document.createElement("div");
+        const action = (label: string, name: string, handler: (button: HTMLButtonElement) => void): void => {
+          const button = document.createElement("button"); button.type = "button"; button.textContent = label;
+          button.dataset.savedReplayAction = name;
+          button.onclick = () => handler(button); actions.append(button);
+        };
+        const perform = async (operation: () => Promise<void>, next: ReplayDraft | undefined): Promise<void> => {
+          actions.querySelectorAll("button").forEach(button => { button.disabled = true; });
+          try { await operation(); if (current()) render(next); }
+          catch {
+            if (!current()) return;
+            status.textContent = "Le replay n’a pas pu être mis à jour. Réessayez.";
+            actions.querySelectorAll("button").forEach(button => { button.disabled = false; });
+          }
+        };
+        if (replay || invalid) {
+          if (replay) action("Lire le replay", "read", button => this.replayController.showAttachment(replay, button));
+          action("Supprimer le replay", "remove", () => { void perform(() => this.replayStore.delete(scope, comment.id), undefined); });
+        } else if (available) {
+          action("Joindre le replay enregistré", "attach", () => {
+            void perform(async () => {
+              await this.replayStore.put(scope, comment.id, available);
+              if (current()) this.replayController.consumeDraft(available);
+            }, available);
+          });
+        }
+        replaySection.replaceChildren(note, actions, status);
+      };
+      void this.replayStore.get(scope, comment.id).then(render, error => {
+        if (!current()) return;
+        if (error instanceof InvalidReplayError) { render(undefined, true); return; }
+        replaySection.hidden = false;
+        replaySection.textContent = "Impossible de charger le replay enregistré.";
+      });
+    }
     this.shadowRoot.querySelector("[data-devver-bind-route]")?.addEventListener("click", () => {
       try {
         const bound = this.commentService.bindCommentToPage(comment, this.pageUrl);
@@ -1216,6 +1338,7 @@ export class DevverOverlay {
    * Close the modal
    */
   public close(): void {
+    this.replayController.close();
     this.modal.close();
   }
 
@@ -1223,7 +1346,7 @@ export class DevverOverlay {
    * Check if modal is open
    */
   public isOpen(): boolean {
-    return this.modal.isOpen();
+    return this.modal.isOpen() || this.replayController.visible;
   }
 
   /** Explicit invalidation for host applications using programmatic animations. */
@@ -1231,7 +1354,7 @@ export class DevverOverlay {
     if (!this.destroyed) this.layoutTracker.schedule(true);
   }
 
-  private getScreenshotScope(): string {
+  private getAttachmentScope(): string {
     const { mode, baseUrl, projectId, repo, branch } = this.commentConfig;
     return JSON.stringify([mode, baseUrl, projectId, repo, branch]);
   }
@@ -1246,6 +1369,28 @@ export class DevverOverlay {
     if (!config.enabled) this.screenshotStore.close();
   }
 
+  public configureReplay(config: ReplayConfig): void {
+    if (this.destroyed) return;
+    this.pendingReplay = undefined;
+    this.commentEditor.close();
+    this.commentLayer.removePreviewPin();
+    this.modal.destroy();
+    this.replayController.configure(config);
+    if (!config.enabled) this.replayStore.close();
+  }
+
+  public async startReplayRecording(options?: ReplayRecordingOptions): Promise<void> {
+    if (!this.destroyed) await this.replayController.start(options);
+  }
+
+  public async stopReplayRecording(): Promise<ReplayDraft | undefined> {
+    return this.destroyed ? undefined : this.replayController.stop();
+  }
+
+  public getReplayDraft(): ReplayDraft | undefined { return this.replayController.getDraft(); }
+  public showReplay(): void { if (!this.destroyed) this.replayController.open(); }
+  public discardReplay(): void { if (!this.destroyed) this.replayController.clear(); }
+
   private defer(callback: () => void, delay: number): void {
     const timer = setTimeout(() => {
       this.timers.delete(timer);
@@ -1257,11 +1402,14 @@ export class DevverOverlay {
   public destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.pendingReplay = undefined;
+    this.replayController.clear();
     this.commentLoadId++;
     this.layoutTracker.destroy();
     this.stopWatchingUrl();
     this.commentService.destroy();
     this.screenshotStore.close();
+    this.replayStore.close();
     this.anchorResolver.clear();
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();

@@ -1,0 +1,110 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>DOM replay text choices</title>
+<h1>DOM replay text choices</h1>
+<pre id="results" role="status">Running...</pre>
+<script type="module">
+const {openPreview, waitFor, sleep} = await import('./overlay-test-utils.js?run=' + crypto.randomUUID());
+const out = document.querySelector('#results');
+let checks = 0, p;
+function assert(value, message) { if (!value) throw new Error(message); out.textContent += `\nPASS ${++checks}: ${message}`; }
+const publicText = 'PUBLIC_PAGE_CONTEXT_7249';
+const secret = 'PRIVATE_FIELD_VALUE_3872';
+const html = `<main><h1>${publicText}</h1><button id="action" title="Ouvrir les détails">Afficher les détails</button><p id="result">En attente</p><input value="${secret}" placeholder="Votre nom"><input type="password" value="${secret}_password"><textarea>${secret}_textarea</textarea><select><option value="${secret}_option">${secret}_option</option></select><div contenteditable="true"><span>${secret}_editable</span></div><div class="rr-mask">${secret}_rrmask</div><div data-devver-private>${secret}_private</div><aside>${secret}_selector</aside><div class="rr-block">${secret}_rrblock</div><input class="rr-ignore" value="${secret}_ignored"></main>`;
+const decode = async draft => JSON.parse(await new Response(draft.blob.stream().pipeThrough(new DecompressionStream('gzip'))).text());
+try {
+  p = await openPreview(html);
+  const api = p.win.DevverOverlay;
+  const query = selector => p.shadow.querySelector(selector);
+  api.configureReplay({enabled:true,blockSelector:'aside'});
+  await api.startReplayRecording();
+  assert(query('[data-replay-step="options"]') && !p.doc.querySelector('[data-devver-recorder]') && !query('.devver-replay-indicator'), 'Starting without an explicit choice opens preflight without loading or starting the recorder');
+  const checkbox = query('[data-replay-mask-texts]');
+  assert(!checkbox.checked && !query('[data-replay-warning]').hidden, 'Page texts are visible by default and the sensitive-data warning appears before recording');
+  assert(query('#devver-replay-protection').textContent.includes('Si le masquage est activé') && query('[data-replay-warning]').textContent.includes('mots de passe') && query('[data-replay-warning]').textContent.includes('privées'), 'Preflight explains that input values, passwords and private regions are recorded without masking');
+  checkbox.click();
+  assert(checkbox.checked && query('[data-replay-warning]').hidden, 'Selecting text masking hides the warning about visible texts');
+  checkbox.click();
+  assert(!checkbox.checked && !query('[data-replay-warning]').hidden, 'Returning to visible texts restores the warning');
+  p.doc.querySelector('#action').onclick = () => { p.doc.querySelector('#result').textContent = publicText + '_changed'; };
+  query('[data-replay-start]').click();
+  await waitFor(() => query('.devver-replay-indicator'), 'Visible recording did not start');
+  assert(!query('.devver-replay-dialog'), 'Confirming preflight starts recording and returns control to the tested page');
+  p.doc.querySelector('#action').click();
+  p.doc.querySelector('input').value = secret + '_typed';
+  p.doc.querySelector('input').dispatchEvent(new p.win.Event('input',{bubbles:true}));
+  p.doc.querySelector('input[type=password]').value = secret + '_password_changed';
+  p.doc.querySelector('input[type=password]').dispatchEvent(new p.win.Event('change',{bubbles:true}));
+  p.doc.querySelector('.rr-ignore').value = secret + '_ignored_changed';
+  p.doc.querySelector('.rr-ignore').dispatchEvent(new p.win.Event('change',{bubbles:true}));
+  p.doc.querySelector('textarea').textContent = secret + '_textarea_changed';
+  p.doc.querySelector('[data-devver-private]').textContent = secret + '_private_changed';
+  p.doc.querySelector('[contenteditable]').innerHTML = `<strong>${secret}_editable_changed</strong>`;
+  const fields = p.doc.createElement('section');
+  fields.innerHTML = `<textarea>${secret}_new_textarea</textarea><div contenteditable><span>${secret}_new_editable</span></div>`;
+  p.doc.querySelector('main').append(fields);
+  await sleep(180);
+  const visible = await api.stopReplayRecording();
+  const visibleDoc = await decode(visible), serialized = JSON.stringify(visibleDoc);
+  assert(visible.privacy === 'unmasked-v1' && visibleDoc.privacy === visible.privacy, 'The draft and file persist the visible-text policy chosen for this recording');
+  assert(serialized.includes(publicText) && serialized.includes('Afficher les détails') && serialized.includes('Ouvrir les détails'), 'Visible mode retains page text, button labels and descriptive attributes');
+  assert(serialized.includes(publicText + '_changed'), 'Visible mode retains ordinary text changes after a click');
+  assert(serialized.includes(secret + '_typed') && serialized.includes(secret + '_textarea_changed') && serialized.includes(secret + '_option'), 'Unmasked recording retains input, textarea and select values');
+  assert(serialized.includes(secret + '_password') && serialized.includes(secret + '_password_changed'), 'Unmasked recording retains both initial and changed password values without rrweb default masking');
+  assert(serialized.includes(secret + '_editable_changed') && serialized.includes(secret + '_new_editable') && serialized.includes(secret + '_new_textarea'), 'Unmasked recording retains edited and dynamically added editable and field contents');
+  assert(serialized.includes(secret + '_private_changed') && serialized.includes(secret + '_selector'), 'Private markers and configured private selectors no longer force exclusion in unmasked mode');
+  assert(serialized.includes(secret + '_rrmask') && serialized.includes(secret + '_rrblock') && serialized.includes(secret + '_ignored_changed'), 'Native rrweb mask, block and ignore classes cannot silently override the unmasked choice');
+  assert(!serialized.includes('Enregistrement en cours') && !serialized.includes('Vérifiez qu’ils'), 'The options, warning and recording indicator never enter the replay');
+  await waitFor(() => query('[data-replay-state="ready"]'), 'Visible replay did not load');
+  let frame = query('.devver-replay-player');
+  let replayDoc = frame.contentDocument.querySelector('#stage iframe').contentDocument;
+  assert(replayDoc.body.textContent.includes(publicText) && replayDoc.body.textContent.includes('Afficher les détails'), 'The reader preserves readable initial page text instead of masking it a second time');
+  assert(frame.contentDocument.querySelector('#status').textContent.includes('non masqués') && query('[data-replay-note]').textContent.includes('non masqués'), 'The reader and replay summary describe the saved visible-text policy');
+  const seek = frame.contentDocument.querySelector('#seek');
+  seek.value = '1000'; seek.dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));
+  await waitFor(() => replayDoc.body.textContent.includes(publicText + '_changed'), 'Visible text mutation did not replay');
+  assert(replayDoc.querySelector('input:not([type=password])').value === secret + '_typed' && replayDoc.querySelector('textarea').value === secret + '_textarea_changed', 'The reader restores actual input and textarea changes without re-masking');
+  assert(replayDoc.querySelector('input[type=password]').value === secret + '_password_changed', 'The reader preserves the recorded password value while retaining the original password input type');
+  assert(replayDoc.body.textContent.includes(secret + '_private_changed') && replayDoc.body.textContent.includes(secret + '_selector') && replayDoc.body.textContent.includes(secret + '_rrblock'), 'Private and rrweb-blocked regions remain present in unmasked playback');
+  assert(replayDoc.body.textContent.includes(secret + '_editable_changed') && replayDoc.body.textContent.includes(secret + '_new_editable'), 'The reader restores existing and dynamically added editable content without forced masking');
+  query('[data-replay-start]').click();
+  assert(query('[data-replay-step="options"]') && !query('[data-replay-mask-texts]').checked && !query('.devver-replay-player') && api.getReplayDraft().blob === visible.blob, 'A new recording asks again with the visible default and keeps the previous replay intact');
+  query('[data-replay-mask-texts]').click();
+  query('[data-replay-back]').click();
+  await waitFor(() => query('[data-replay-state="ready"]'), 'Previous replay could not reopen');
+  assert(api.getReplayDraft().privacy === 'unmasked-v1' && query('[data-replay-note]').textContent.includes('non masqués'), 'Changing an unconfirmed option never changes the policy of an existing replay');
+  query('[data-replay-start]').click();
+  assert(!query('[data-replay-mask-texts]').checked, 'Each preflight resets the choice instead of reusing the last checkbox state');
+  query('[data-replay-mask-texts]').click();
+  query('[data-replay-start]').click();
+  await waitFor(() => query('.devver-replay-indicator'), 'Masked recording did not start');
+  await sleep(40);
+  const strict = await api.stopReplayRecording(), strictDoc = await decode(strict);
+  assert(strict.privacy === 'strict-v1' && strictDoc.privacy === 'strict-v1' && !JSON.stringify(strictDoc).includes(publicText) && !JSON.stringify(strictDoc).includes(secret), 'Choosing masking removes page texts before retention and persists strict-v1');
+  await waitFor(() => query('[data-replay-state="ready"]'), 'Masked replay did not load');
+  frame = query('.devver-replay-player');
+  replayDoc = frame.contentDocument.querySelector('#stage iframe').contentDocument;
+  assert(!replayDoc.body.textContent.includes(publicText) && frame.contentDocument.querySelector('#status').textContent.includes('Textes et saisies masqués'), 'The reader keeps a masked recording masked and reports its own policy');
+  await api.startReplayRecording();
+  assert(!query('.devver-replay-indicator') && api.getReplayDraft().blob === strict.blob && !query('[data-replay-mask-texts]').checked, 'No-argument API calls always ask before replacing an existing replay');
+  query('[data-replay-close]').click();
+  assert(api.getReplayDraft().blob === strict.blob, 'Cancelling preflight preserves the saved replay');
+  for (const options of [{}, {maskTexts:'false'}, null]) {
+    let rejected = false; try { await api.startReplayRecording(options); } catch { rejected = true; }
+    assert(rejected && !query('.devver-replay-indicator'), 'The programmatic API rejects an absent or invalid masking choice: ' + JSON.stringify(options));
+  }
+  const recorder = p.win.__DEVVER_DOM_RECORDER__;
+  p.win.__DEVVER_DOM_RECORDER__ = {...recorder,protocol:1};
+  let incompatible = false; try { await api.startReplayRecording({maskTexts:false}); } catch { incompatible = true; }
+  assert(incompatible && !query('.devver-replay-indicator') && api.getReplayDraft().blob === strict.blob, 'An older recorder cannot silently ignore the visible-text choice or replace the previous replay');
+  p.win.__DEVVER_DOM_RECORDER__ = recorder;
+  const options = {maskTexts:false};
+  const starting = api.startReplayRecording(options); options.maskTexts = true;
+  await starting; await sleep(30);
+  const frozen = await api.stopReplayRecording();
+  assert(frozen.privacy === 'unmasked-v1' && JSON.stringify(await decode(frozen)).includes(publicText), 'The explicit API snapshots the chosen mode before asynchronous module loading');
+  api.discardReplay();
+  p.close();
+  out.textContent += `\nAll ${checks} checks passed.`;
+} catch (error) { out.textContent += '\nFAIL ' + error.stack; p?.close(); throw error; }
+</script>

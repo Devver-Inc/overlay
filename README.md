@@ -6,6 +6,7 @@ Widget de commentaires façon Figma pour annoter n'importe quelle page web. Desi
 
 - [Ce qui est fait, ce qui reste à faire et les validations réalisées](docs/comment-attachments-status.md).
 - [Contrat backend proposé : commentaire et images envoyés au clic Publier](docs/comment-attachments-api.md).
+- [Prototype local de capture et replay du DOM](docs/dom-replay-prototype.md).
 
 La capture, les imports, le floutage et les galeries ont été intégrés à `dev`
 (`65d265f`) avec une persistance locale des images. Leur upload backend
@@ -266,6 +267,40 @@ référencées dans une issue via un lien Devver durable et autorisé ; le parta
 GitHub reste à définir avec le backend. Les originaux non floutés, identifiants
 locaux, clés de bucket et URLs signées expirantes ne sont pas des liens d’issue.
 
+## Capture et replay du DOM
+
+Le prototype permet d’enregistrer explicitement une interaction sur la page
+testée, puis de la relire dans l’overlay avec pause, timeline et vitesse. Avant
+chaque enregistrement, aucun masquage n’est appliqué par défaut : textes, saisies
+et zones privées sont enregistrés, avec un avertissement. L’utilisateur peut
+choisir « Masquer les textes et les saisies » ; ce choix masque les textes et
+les champs et exclut les zones privées. L’interface Devver est exclue de la capture. La capture continue pendant les routes SPA et s’arrête au rechargement.
+
+```javascript
+DevverOverlay.configureReplay({ enabled: true });
+```
+
+Le SDK charge les moteurs d’enregistrement et de lecture à la demande depuis la
+même release, avec une seule balise injectée. Après vérification, « Joindre à un
+commentaire » ouvre le placement du commentaire avec le replay sélectionné. Dans
+l’éditeur, on peut aussi enregistrer une interaction ou joindre la capture disponible.
+Le brouillon conserve son texte et ses images pendant l’enregistrement.
+
+Au clic Publier, le replay est conservé localement dans IndexedDB avec le commentaire.
+Ouvrir le commentaire puis « Lire le replay » permet de le relire, y compris après
+rechargement. On peut joindre un replay à un commentaire existant et le supprimer
+indépendamment du texte et des images. Un commentaire contient un replay et peut
+garder sa galerie d’images. L’upload et la lecture partagée via le backend restent
+à implémenter ; aucun fichier DOM n’est envoyé dans l’actuel JSON de commentaire.
+
+Un échec du stockage du replay ne bloque pas la sauvegarde des images. La reprise
+réutilise le commentaire déjà créé et garde son texte envoyé en lecture seule.
+La déconnexion ferme les brouillons et invalide leurs réponses tardives. Un replay
+aux métadonnées incompatibles reste supprimable depuis le commentaire.
+
+Voir [la démo locale](http://127.0.0.1:4187/example-replay.html) et
+[le périmètre, la confidentialité, l’isolation et les limites](docs/dom-replay-prototype.md).
+
 ## 🎨 Personnalisation CSS
 
 Variables CSS disponibles :
@@ -316,6 +351,16 @@ Après `npm run build`, servir la racine du dépôt avec un serveur HTTP puis ou
 - `tests/screenshot-robustness.html` : CSP restrictive, libération des bitmaps et
   canevas, fenêtres réentrantes, gestes tactiles interrompus, historique et coût
   du flou, chargement du SDK et du moteur depuis une autre origine ;
+- `tests/dom-replay.html` : enregistrement et lecture réels, secrets de contrôle,
+  limites, annulation, nettoyage, distribution externe et nonce CSP ;
+- `tests/dom-replay-texts.html` : choix avant capture, avertissement, textes lisibles,
+  mutations, saisies et zones privées sans masquage, respect du mode enregistré à la lecture ;
+- `tests/comment-replays.html` : association au brouillon et aux commentaires existants,
+  persistance après rechargement, images, erreurs et reprise sans double publication ;
+- `tests/replay-error-recovery.html` : sauvegardes indépendantes des images et du replay,
+  déconnexion et réponses tardives, champs verrouillés, nettoyage des métadonnées invalides ;
+- `tests/dom-replay-security.html` : contenu actif hostile, formats incompatibles
+  et plafonds de décompression du lecteur ;
 - `tests/overlay-performance.html` : mesures instrumentées sur 100, 500 et 1 000
   commentaires, avec cibles distinctes ou partagées. Le paramètre
   `?baseline=/ancien-bundle.js` ajoute une comparaison avec un bundle précédent.

@@ -6,8 +6,11 @@ import { decodeScreenshot, importScreenshot, MAX_SCREENSHOTS_PER_COMMENT, type S
 import { capturePage } from "../capture/capturePage";
 import { reviewScreenshot } from "./screenshotReview";
 import { ScreenshotPreview } from "./screenshotPreview";
+import type { ReplayDraft } from "../replay/types";
+import { replaySummary } from "../replay/summary";
+import { ReplayAttachmentSaveError } from "../replay/store";
 
-type SubmitHandler = (text: string, guestEmail?: string, screenshots?: readonly ScreenshotAttachment[]) => void | Promise<void>;
+type SubmitHandler = (text: string, guestEmail?: string, screenshots?: readonly ScreenshotAttachment[], replay?: ReplayDraft) => void | Promise<void>;
 type CancelHandler = () => void;
 type ChangeAuthorHandler = () => void;
 
@@ -20,6 +23,12 @@ interface CommentEditorOptions {
   screenshots?: boolean;
   captureHost?: HTMLElement;
   rendererUrl?: string;
+  replay?: {
+    initial?: ReplayDraft;
+    getDraft: () => ReplayDraft | undefined;
+    onRecord: () => void;
+    onRead: (draft: ReplayDraft, returnFocus: HTMLElement) => void;
+  };
   onSubmit: SubmitHandler;
   onCancel: CancelHandler;
   onChangeAuthor: ChangeAuthorHandler;
@@ -45,6 +54,8 @@ export class CommentEditor {
   private frame = 0;
   private captureAbort: AbortController | undefined;
   private screenshots: ScreenshotAttachment[] = [];
+  private replay: ReplayDraft | undefined;
+  private refreshReplay = (): void => {};
   private readonly thumbnails = new Map<string, { blob: Blob; preview: ScreenshotPreview }>();
   private nextImageId = 0;
   private stopPositioning = (): void => {};
@@ -58,6 +69,7 @@ export class CommentEditor {
    */
   public open(options: CommentEditorOptions): void {
     this.close();
+    this.replay = options.replay?.initial;
 
     const editor = document.createElement("div");
     editor.className = "devver-comment-editor";
@@ -101,6 +113,13 @@ export class CommentEditor {
           <div class="devver-capture-thumbnail" aria-label="Images du commentaire" hidden></div>
           <p role="status" data-capture-status></p>
         </div>` : ""}
+        ${options.replay ? `<section class="devver-comment-replay" aria-label="Replay du commentaire">
+          <p data-comment-replay-summary></p>
+          <button type="button" data-comment-replay="attach">Joindre le replay enregistré</button>
+          <button type="button" data-comment-replay="record">Enregistrer une interaction</button>
+          <button type="button" data-comment-replay="read">Lire le replay</button>
+          <button type="button" data-comment-replay="remove">Retirer le replay</button>
+        </section>` : ""}
         <p role="status" data-submit-status hidden></p>
         <div class="devver-comment-editor-actions">
           <button type="button" class="devver-comment-editor-cancel">Annuler</button>
@@ -117,6 +136,7 @@ export class CommentEditor {
     const emailInput = editor.querySelector<HTMLInputElement>(".devver-comment-editor-email");
     const submitStatus = editor.querySelector<HTMLElement>("[data-submit-status]")!;
     let submitting = false;
+    let committed = false;
     const position = (): void => {
       const { width, height } = editor.getBoundingClientRect();
       editor.style.left = `${Math.max(12, Math.min(options.x - width / 2, innerWidth - width - 12))}px`;
@@ -138,8 +158,33 @@ export class CommentEditor {
       if (thumbnail) thumbnail.hidden = this.screenshots.length === 0;
       const count = editor.querySelector<HTMLElement>("[data-capture-count]");
       if (count) count.textContent = `${this.screenshots.length}/${MAX_SCREENSHOTS_PER_COMMENT} images`;
+      this.refreshReplay();
       position();
     };
+    this.refreshReplay = (): void => {
+      if (!options.replay) return;
+      const available = options.replay.getDraft();
+      const attached = this.replay;
+      const summary = editor.querySelector<HTMLElement>("[data-comment-replay-summary]")!;
+      summary.textContent = attached ? `Replay joint · ${replaySummary(attached)}` : "";
+      const attach = editor.querySelector<HTMLButtonElement>('[data-comment-replay="attach"]')!;
+      attach.hidden = !available || available.blob === attached?.blob;
+      attach.textContent = attached ? "Remplacer par le replay enregistré" : "Joindre le replay enregistré";
+      editor.querySelector<HTMLButtonElement>('[data-comment-replay="record"]')!.hidden = Boolean(attached || available);
+      for (const action of ["read", "remove"]) editor.querySelector<HTMLButtonElement>(`[data-comment-replay="${action}"]`)!.hidden = !attached;
+      editor.querySelectorAll<HTMLButtonElement>("[data-comment-replay]").forEach(button => { button.disabled = Boolean(this.captureAbort) || submitting; });
+      position();
+    };
+    editor.querySelector(".devver-comment-replay")?.addEventListener("click", event => {
+      if (submitting || this.captureAbort || !options.replay) return;
+      const button = (event.target as Element).closest<HTMLButtonElement>("button[data-comment-replay]");
+      if (!button) return;
+      const action = button.dataset.commentReplay;
+      if (action === "attach") this.setReplay(options.replay.getDraft());
+      if (action === "record") options.replay.onRecord();
+      if (action === "read" && this.replay) options.replay.onRead(this.replay, button);
+      if (action === "remove") this.setReplay(undefined);
+    });
     const showDraft = (): void => {
       for (const [id, thumbnail] of this.thumbnails) {
         if (this.screenshots.find((image) => image.id === id)?.blob !== thumbnail.blob) {
@@ -265,13 +310,16 @@ export class CommentEditor {
 
     form?.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (this.captureAbort || submitting) return;
+      if (this.editor !== editor || editor.hidden || this.captureAbort || submitting) return;
       if (!(textarea instanceof HTMLTextAreaElement)) return;
       const value = textarea.value.trim();
       if (!value) return;
 
       const guestEmail = emailInput?.value.trim() || undefined;
       submitting = true;
+      textarea.readOnly = true;
+      if (emailInput) emailInput.readOnly = true;
+      (changeAuthorBtn as HTMLButtonElement).disabled = true;
       submitStatus.hidden = true;
       submitStatus.textContent = "";
       refreshCapture();
@@ -284,18 +332,29 @@ export class CommentEditor {
       }
 
       try {
-        await options.onSubmit(value, guestEmail, [...this.screenshots]);
+        await options.onSubmit(value, guestEmail, [...this.screenshots], this.replay ? {...this.replay} : undefined);
         if (this.editor === editor) this.close();
       } catch (error) {
         if (this.editor !== editor) return;
         console.warn("[DevverOverlay] Unable to submit comment", error);
         submitting = false;
-        submitStatus.textContent = "Publication impossible. Votre brouillon est conservé. Réessayez.";
+        const partial = error instanceof ReplayAttachmentSaveError;
+        if (partial) {
+          committed = true;
+          // Keep the displayed committed fields aligned with the sent snapshot,
+          // even if host code changed their DOM values while the request ran.
+          textarea.value = value;
+          if (emailInput) emailInput.value = guestEmail ?? "";
+        }
+        textarea.readOnly = committed;
+        if (emailInput) emailInput.readOnly = committed;
+        (changeAuthorBtn as HTMLButtonElement).disabled = Boolean(options.lockAuthor) || committed;
+        submitStatus.textContent = partial ? error.message : "Publication impossible. Votre brouillon est conservé. Réessayez.";
         submitStatus.hidden = false;
         refreshCapture();
         if (submitBtn) {
           submitBtn.disabled = false;
-          submitBtn.textContent = "Publier";
+          submitBtn.textContent = partial ? "Réessayer l’ajout" : "Publier";
         }
       }
     });
@@ -322,6 +381,20 @@ export class CommentEditor {
     }
   }
 
+  public setReplay(draft: ReplayDraft | undefined): void {
+    if (!this.editor) return;
+    this.replay = draft ? {...draft} : undefined;
+    this.refreshReplay();
+  }
+
+  /** Preserve text and attachments while the tested page is being recorded. */
+  public setSuspended(value: boolean): void {
+    if (!this.editor) return;
+    if (value) this.captureAbort?.abort();
+    this.editor.hidden = value;
+    if (!value) this.refreshReplay();
+  }
+
   /**
    * Close and remove the editor
    */
@@ -329,6 +402,8 @@ export class CommentEditor {
     this.captureAbort?.abort();
     this.captureAbort = undefined;
     this.screenshots = [];
+    this.replay = undefined;
+    this.refreshReplay = () => {};
     for (const thumbnail of this.thumbnails.values()) thumbnail.preview.dispose();
     this.thumbnails.clear();
     this.stopPositioning();

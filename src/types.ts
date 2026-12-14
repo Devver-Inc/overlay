@@ -1,3 +1,6 @@
+import type { ReplayConfig, ReplayDraft, ReplayRecordingOptions } from "./replay/types";
+export type { ReplayConfig, ReplayDraft, ReplayRecordingOptions, ReplayPrivacyMode } from "./replay/types";
+
 export interface OverlayOptions {
   title?: string;
   content?: string;
@@ -96,6 +99,12 @@ declare global {
 }
 
 export type DevverOverlayAPI = {
+  configureReplay: (config: ReplayConfig) => void;
+  startReplayRecording: (options?: ReplayRecordingOptions) => Promise<void>;
+  stopReplayRecording: () => Promise<ReplayDraft | undefined>;
+  getReplayDraft: () => ReplayDraft | undefined;
+  showReplay: () => void;
+  discardReplay: () => void;
   configureScreenshots: (config: ScreenshotConfig) => void;
   refreshPositions: () => void;
   destroy: () => void;

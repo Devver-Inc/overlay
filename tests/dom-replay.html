@@ -1,0 +1,176 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>DOM replay regression</title>
+<h1>DOM replay regression</h1>
+<pre id="results" role="status">Running...</pre>
+<script type="module">
+const {openPreview, waitFor, sleep} = await import('./overlay-test-utils.js?run=' + crypto.randomUUID());
+const out = document.querySelector('#results');
+let checks = 0, p;
+const secret = 'DEVVER_SECRET_8492';
+const assert = (value, message) => { if (!value) throw new Error(message); out.textContent += `\nPASS ${++checks}: ${message}`; };
+const html = `<style>.${secret}{background:#f00;width:200px;padding:12px;border-radius:12px;border:1px solid red}#panel[hidden]{display:none}#panel{background:#0f0;height:100px}</style><main><button id="action">Ouvrir</button><div id="panel" hidden>Résultat</div><input value="${secret}" placeholder="${secret}" title="${secret}" data-token="${secret}"><textarea>${secret}</textarea><div class="${secret}" aria-label="${secret}" style="--secret:${secret};background-image:url(https://example.invalid/${secret})">${secret}</div><div data-devver-private>${secret}</div></main>`;
+async function decode(draft) { return JSON.parse(await new Response(draft.blob.stream().pipeThrough(new DecompressionStream('gzip'))).text()); }
+try {
+  p = await openPreview(html);
+  const api = p.win.DevverOverlay;
+  assert(!p.shadow.querySelector('[aria-label="Enregistrer une interaction"]') && !p.doc.querySelector('[data-devver-recorder]'), 'Replay is opt-in and loads no engine by default');
+  api.configureReplay({enabled:true});
+  p.shadow.querySelector('[aria-label="Enregistrer une interaction"]').click();
+  assert(p.shadow.querySelector('.devver-replay-dialog') && !p.doc.querySelector('[data-devver-recorder]'), 'Opening the recording controls does not load either heavy module');
+  let liveActions = 0;
+  p.doc.querySelector('#action').onclick = () => { liveActions++; p.doc.querySelector('#panel').hidden = false; };
+  await api.startReplayRecording({maskTexts:true});
+  assert(p.shadow.querySelector('.devver-replay-indicator') && !p.shadow.querySelector('.devver-replay-dialog'), 'An explicit start begins recording and leaves the tested page interactive');
+  assert(!api.getReplayDraft(), 'An active recording is not exposed as a completed draft');
+  p.doc.querySelector('#action').click();
+  p.doc.querySelector('input').value = secret + '_changed';
+  p.doc.querySelector('input').dispatchEvent(new p.win.Event('input', {bubbles:true}));
+  p.doc.querySelector('textarea').value = secret + '_textarea';
+  p.doc.querySelector('textarea').dispatchEvent(new p.win.Event('input', {bubbles:true}));
+  p.doc.querySelector('#panel').textContent = secret + '_mutation';
+  p.win.history.pushState({}, '', '#/details?token=' + secret);
+  await sleep(180);
+  assert(p.shadow.querySelector('.devver-replay-indicator'), 'SPA navigation does not cancel the recording');
+  api.enableComments();
+  assert(!p.doc.body.classList.contains('devver-comment-mode'), 'Recording cannot accidentally enable comment placement');
+  const draft = await api.stopReplayRecording();
+  assert(draft?.blob.type === 'application/gzip' && draft.uncompressedBytes <= 10*1024*1024 && draft.blob.size <= 5*1024*1024, 'Stopping produces a bounded gzip replay in memory');
+  const doc = await decode(draft);
+  const text = JSON.stringify(doc);
+  assert(!text.includes(secret) && !text.includes('example.invalid') && !text.includes('data-token'), 'Initial snapshots, mutations, inputs, CSS identities, attributes and URLs retain no secret canaries');
+  assert(!text.includes('Enregistrement en cours') && !text.includes('devver-overlay-root') && !text.includes('devver-replay-indicator'), 'The retained replay excludes the Devver interface');
+  assert(doc.events.some(e => e.type === 2) && doc.events.some(e => e.type === 3 && e.data.source === 0) && doc.events.some(e => e.type === 3 && e.data.source === 5), 'A real rrweb stream retains the full snapshot, DOM changes and masked input events');
+  assert(doc.events.some(e => e.type === 5 && e.data.tag === 'devver-route') && doc.events.filter(e => e.type === 4).every(e => e.data.href === 'about:blank'), 'SPA route markers retain no original URL or query values');
+  const knownIds = new Set();
+  const collect = node => { knownIds.add(node.id); for (const child of node.childNodes ?? []) collect(child); };
+  collect(doc.events.find(event => event.type === 2).data.node);
+  let validParents = true;
+  for (const event of doc.events.filter(event => event.type === 3 && event.data.source === 0)) {
+    for (const addition of event.data.adds) collect(addition.node);
+    validParents &&= event.data.adds.every(addition => knownIds.has(addition.parentId));
+  }
+  assert(validParents, 'Retained DOM additions reference retained parents rather than excluded overlay nodes');
+  await waitFor(() => p.shadow.querySelector('[data-replay-state="ready"]') || p.shadow.querySelector('[data-replay-state="error"]'), 'The player did not answer');
+  const ready = p.shadow.querySelector('[data-replay-state="ready"]');
+  assert(ready, 'The recorded interaction loads in the actual isolated rrweb player' + (ready ? '' : ': ' + p.shadow.querySelector('[data-replay-view]').dataset.replayError));
+  const frame = p.shadow.querySelector('.devver-replay-player');
+  const replayFrame = frame.contentDocument.querySelector('#stage iframe');
+  assert(replayFrame?.getAttribute('sandbox') === 'allow-same-origin' && !replayFrame.sandbox.contains('allow-scripts'), 'Recorded DOM is reconstructed only in a script-disabled sandbox');
+  assert(frame.contentDocument.querySelector('meta[http-equiv="Content-Security-Policy"]').content.includes("connect-src 'none'"), 'The player document declares a restrictive network CSP');
+  const nodes = [];
+  const visit = node => { nodes.push(node); for (const child of node.childNodes ?? []) visit(child); };
+  visit(doc.events.find(event => event.type === 2).data.node);
+  const panelId = nodes.find(node => node.tagName === 'div' && node.attributes && 'hidden' in node.attributes).attributes.id;
+  const seek = frame.contentDocument.querySelector('#seek');
+  seek.value = '1000'; seek.dispatchEvent(new frame.contentWindow.Event('input', {bubbles:true}));
+  await waitFor(() => replayFrame.contentDocument.getElementById(panelId)?.hidden === false, 'The recorded DOM mutation was not applied').catch(error => { throw new Error(error.message + ' duration=' + doc.durationMs + ' events=' + JSON.stringify(doc.events.filter(e=>e.type===3&&e.data.source===0)) + ' expected=' + panelId + ' actual=' + replayFrame.contentDocument.body.innerHTML.slice(0,2000)); });
+  assert(replayFrame.contentDocument.getElementById(panelId).textContent.includes('•'), 'Seeking reconstructs the recorded visible state with masked mutation text');
+  const violations = [];
+  replayFrame.contentDocument.addEventListener('securitypolicyviolation', event => violations.push(event));
+  const networkCanary = replayFrame.contentDocument.createElement('img');
+  networkCanary.src = 'https://example.invalid/replay-network-canary';
+  replayFrame.contentDocument.body.append(networkCanary);
+  await waitFor(() => violations.some(event => event.disposition === 'enforce' && event.violatedDirective.includes('img-src')), 'Replay resource requests were not blocked');
+  assert(true, 'The reconstructed document enforces its network policy after a snapshot rebuild');
+  const styledNode = nodes.find(node => node.tagName === 'div' && node.attributes?.class);
+  assert(replayFrame.contentWindow.getComputedStyle(replayFrame.contentDocument.querySelector('.' + styledNode.attributes.class)).backgroundColor === 'rgb(255, 0, 0)', 'Anonymized CSS selectors preserve the recorded layout styles');
+  assert(replayFrame.contentWindow.getComputedStyle(replayFrame.contentDocument.querySelector('.' + styledNode.attributes.class)).borderTopLeftRadius === '12px', 'Basic borders and rounded corners retain their recorded appearance');
+  assert(liveActions === 1 && p.doc.querySelector('#panel').hidden === false, 'Opening playback does not re-execute application actions');
+  p.shadow.querySelector('[data-replay-close]').click();
+  assert(!frame.isConnected && api.getReplayDraft()?.blob === draft.blob, 'Closing playback destroys its frame while retaining the validated memory draft');
+  api.showReplay();
+  await waitFor(() => p.shadow.querySelector('[data-replay-state="ready"]'), 'The replay could not be reopened');
+  assert(p.shadow.querySelector('.devver-replay-player') !== frame, 'Reopening builds a new isolated player');
+  api.discardReplay();
+  assert(!api.getReplayDraft() && !p.shadow.querySelector('.devver-replay-dialog'), 'Discarding releases the replay and its player');
+  api.configureReplay({enabled:true, maxDurationMs:250});
+  await api.startReplayRecording({maskTexts:true});
+  await waitFor(() => api.getReplayDraft()?.reason === 'duration', 'The duration limit did not stop recording');
+  assert(api.getReplayDraft().durationMs <= 250 && !p.shadow.querySelector('.devver-replay-indicator'), 'The duration limit stops and finalizes a bounded replay automatically');
+  api.configureReplay({enabled:true, maxBytes:6000});
+  await api.startReplayRecording({maskTexts:true});
+  const oversized = p.doc.createElement('div'); oversized.textContent = 'x'.repeat(100_000); p.doc.querySelector('main').append(oversized);
+  await waitFor(() => api.getReplayDraft()?.reason === 'size', 'The byte limit did not stop recording');
+  assert(api.getReplayDraft().uncompressedBytes <= 6000 && (await decode(api.getReplayDraft())).events.some(event => event.type === 2), 'Size saturation retains a complete replay prefix instead of truncating dependent events');
+  oversized.remove();
+  api.configureReplay({enabled:true, maxBytes:1024});
+  let rejected = false; try { await api.startReplayRecording({maskTexts:true}); } catch { rejected = true; }
+  assert(rejected && !api.getReplayDraft() && !p.shadow.querySelector('.devver-replay-indicator'), 'An initial snapshot exceeding the budget is rejected without a partial replay');
+  api.configureReplay({enabled:true});
+  await api.startReplayRecording({maskTexts:true});
+  Object.defineProperty(p.doc, 'hidden', {configurable:true, value:true});
+  p.doc.dispatchEvent(new p.win.Event('visibilitychange'));
+  await waitFor(() => api.getReplayDraft()?.reason === 'hidden', 'Hiding the page did not stop recording');
+  assert(!p.shadow.querySelector('.devver-replay-indicator'), 'Hiding the tested page stops recording instead of collecting in the background');
+  delete p.doc.hidden;
+  api.discardReplay();
+  await api.startReplayRecording({maskTexts:true});
+  p.win.dispatchEvent(new p.win.Event('pagehide'));
+  assert(!api.getReplayDraft() && !p.shadow.querySelector('.devver-replay-indicator'), 'Leaving or reloading the document discards the active recording without resuming it');
+  await api.startReplayRecording({maskTexts:true});
+  api.configureComments({projectId:'another-project'});
+  assert(!api.getReplayDraft() && !p.shadow.querySelector('.devver-replay-indicator') && !p.shadow.querySelector('.devver-replay-dialog'), 'Changing project aborts recording and clears its memory draft');
+  await api.startReplayRecording({maskTexts:true});
+  const router = p.win.history.pushState;
+  const hostRouter = function(...args) { return router.apply(this, args); };
+  p.win.history.pushState = hostRouter;
+  api.destroy();
+  await sleep(100);
+  assert(!p.doc.querySelector('#devver-overlay-root') && !api.getReplayDraft() && p.win.history.pushState === hostRouter, 'Destroy releases the recorder and preserves later host-router wrappers');
+  p.close();
+
+  p = await openPreview('<button>Test</button>');
+  p.win.DevverOverlay.configureReplay({enabled:true, recorderUrl:new URL('./fixtures/missing-recorder.js',location.href).href});
+  rejected = false; try { await p.win.DevverOverlay.startReplayRecording({maskTexts:true}); } catch { rejected = true; }
+  assert(rejected && !p.shadow.querySelector('.devver-replay-indicator') && !p.win.DevverOverlay.getReplayDraft(), 'A module load failure leaves no active recording and reports a recoverable error');
+  p.win.DevverOverlay.configureReplay({enabled:true});
+  await p.win.DevverOverlay.startReplayRecording({maskTexts:true});
+  await p.win.DevverOverlay.stopReplayRecording();
+  assert(p.win.DevverOverlay.getReplayDraft(), 'An explicit retry after a load failure can record normally');
+  p.close();
+
+  p = await openPreview('<button>Test</button>');
+  const append = p.doc.head.append.bind(p.doc.head);
+  p.doc.head.append = (...nodes) => {
+    if (nodes.some(node => node instanceof p.win.HTMLScriptElement && 'devverRecorder' in node.dataset)) { setTimeout(() => append(...nodes),100); return; }
+    return append(...nodes);
+  };
+  p.win.DevverOverlay.configureReplay({enabled:true});
+  const starting = p.win.DevverOverlay.startReplayRecording({maskTexts:true});
+  p.win.DevverOverlay.discardReplay();
+  await starting; await sleep(150);
+  assert(!p.shadow.querySelector('.devver-replay-indicator') && !p.win.DevverOverlay.getReplayDraft() && !p.doc.querySelector('#devver-overlay-root').classList.contains('devver-replay-excluded'), 'A late module load after cancellation cannot start capture');
+  p.close();
+
+  p = await openPreview('<button>Test</button>', {beforeLoad(win) { Object.defineProperty(win,'CompressionStream',{value:undefined,configurable:true}); }});
+  p.win.DevverOverlay.configureReplay({enabled:true});
+  rejected = false; try { await p.win.DevverOverlay.startReplayRecording({maskTexts:true}); } catch { rejected = true; }
+  assert(rejected && !p.shadow.querySelector('.devver-replay-indicator'), 'Unsupported compression capabilities fail without starting observers');
+  p.close();
+
+  const cdn = new URL('../public/devver-overlay.iife.js',location.href); cdn.hostname = 'localhost'; cdn.searchParams.set('test-run',crypto.randomUUID());
+  p = await openPreview('<button>Test</button>', {bundle:cdn.href});
+  p.win.DevverOverlay.configureReplay({enabled:true});
+  await p.win.DevverOverlay.startReplayRecording({maskTexts:true});
+  await p.win.DevverOverlay.stopReplayRecording();
+  await waitFor(() => p.shadow.querySelector('[data-replay-state="ready"]'), 'The external player did not load');
+  assert(new URL(p.doc.querySelector('[data-devver-recorder]').src).hostname === 'localhost' && p.shadow.querySelector('.devver-replay-player').srcdoc.includes('localhost:4187/public/devver-player.iife.js'), 'One external SDK loads both sibling replay modules from its own release origin');
+  p.close();
+
+  const cspFailures = [];
+  p = await openPreview('<button>Test</button>', {nonce:'dom-replay-nonce', beforeLoad(win) {
+    win.document.addEventListener('securitypolicyviolation', event => cspFailures.push({directive:event.violatedDirective,uri:event.blockedURI}));
+    const meta = win.document.createElement('meta'); meta.httpEquiv = 'Content-Security-Policy';
+    meta.content = "default-src 'self'; script-src 'nonce-dom-replay-nonce'; style-src 'unsafe-inline'; frame-src 'self' about:; connect-src 'self' https://example.invalid; img-src 'none'";
+    win.document.head.append(meta);
+  }});
+  p.win.DevverOverlay.configureReplay({enabled:true});
+  await p.win.DevverOverlay.startReplayRecording({maskTexts:true});
+  await p.win.DevverOverlay.stopReplayRecording();
+  await waitFor(() => p.shadow.querySelector('[data-replay-state="ready"]') || p.shadow.querySelector('[data-replay-state="error"]'), 'The nonced player did not load').catch(error=>{throw new Error(error.message+' '+JSON.stringify(cspFailures)+' '+p.shadow.querySelector('.devver-replay-player')?.srcdoc);});
+  assert(p.shadow.querySelector('[data-replay-state="ready"]') && p.doc.querySelector('[data-devver-recorder]').nonce === 'dom-replay-nonce' && p.shadow.querySelector('.devver-replay-player').srcdoc.includes('nonce="dom-replay-nonce"'), 'Recorder and player preserve the injected SDK nonce under a strict parent CSP: ' + (p.shadow.querySelector('[data-replay-view]').dataset.replayError ?? 'ready'));
+  p.close();
+  out.textContent += `\nAll ${checks} checks passed.`;
+} catch (error) { out.textContent += '\nFAIL ' + error.stack; p?.close(); throw error; }
+</script>

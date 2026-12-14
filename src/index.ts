@@ -52,6 +52,12 @@ const devverOverlay = new DevverOverlay();
  * Accessible via `window.DevverOverlay` or `DevverOverlay`
  */
 const api: DevverOverlayAPI = {
+  configureReplay: (config) => devverOverlay.configureReplay(config),
+  startReplayRecording: (options) => devverOverlay.startReplayRecording(options),
+  stopReplayRecording: () => devverOverlay.stopReplayRecording(),
+  getReplayDraft: () => devverOverlay.getReplayDraft(),
+  showReplay: () => devverOverlay.showReplay(),
+  discardReplay: () => devverOverlay.discardReplay(),
   configureScreenshots: (config) => devverOverlay.configureScreenshots(config),
   refreshPositions: () => devverOverlay.refreshPositions(),
   destroy: () => devverOverlay.destroy(),
