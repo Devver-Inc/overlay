@@ -45,6 +45,7 @@ import {
   globalScope,
   getScrollPosition,
   getPageUrl,
+  isSameProjectUrl,
   normalizePageUrl,
   scrollTo,
   watchUrlChanges,
@@ -682,8 +683,11 @@ export class DevverOverlay {
     );
   }
 
+  // The sign-in popup and the token cache key both need the organization, so a
+  // signed-in commenter is scoped to it, whatever the permission. The auth portal
+  // now requires it; without it, email_required previews could not sign in.
   private getAuthOrganizationId(): string | undefined {
-    return this.requiresAuthenticatedComments()
+    return this.commentConfig.mode === "api"
       ? this.commentConfig.organizationId
       : undefined;
   }
@@ -791,7 +795,7 @@ export class DevverOverlay {
         default:
           this.showAuthMessage(
             "Connexion impossible",
-            "La connexion Devver n'a pas pu être finalisée.",
+            "La connexion Devver n'a pas pu être finalisée. La raison est affichée dans la fenêtre de connexion.",
           );
           return;
       }
@@ -1238,6 +1242,11 @@ export class DevverOverlay {
   }
 
   private navigateToCommentPage(comment: CommentItem): void {
+    // Anyone who can comment chooses this URL.
+    if (!isSameProjectUrl(comment.pageUrl)) {
+      this.showCommentModal(comment);
+      return;
+    }
     this.savePendingCommentFocus(comment);
     if (globalScope.location) {
       globalScope.location.href = comment.pageUrl;
