@@ -329,7 +329,8 @@ export class LogtoAuthService {
         if (data.type !== "devver-overlay-auth" || data.nonce !== nonce) return;
 
         cleanup();
-        popup?.close();
+        // On an error, only the popup tells the reason.
+        if (!data.error) popup?.close();
 
         if (data.error || !data.accessToken) {
           if (data.profileOnly && !data.error) {

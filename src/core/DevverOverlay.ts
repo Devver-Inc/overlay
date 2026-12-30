@@ -45,6 +45,7 @@ import {
   globalScope,
   getScrollPosition,
   getPageUrl,
+  isSameProjectUrl,
   normalizePageUrl,
   scrollTo,
   watchUrlChanges,
@@ -794,7 +795,7 @@ export class DevverOverlay {
         default:
           this.showAuthMessage(
             "Connexion impossible",
-            "La connexion Devver n'a pas pu être finalisée.",
+            "La connexion Devver n'a pas pu être finalisée. La raison est affichée dans la fenêtre de connexion.",
           );
           return;
       }
@@ -1241,6 +1242,11 @@ export class DevverOverlay {
   }
 
   private navigateToCommentPage(comment: CommentItem): void {
+    // Anyone who can comment chooses this URL.
+    if (!isSameProjectUrl(comment.pageUrl)) {
+      this.showCommentModal(comment);
+      return;
+    }
     this.savePendingCommentFocus(comment);
     if (globalScope.location) {
       globalScope.location.href = comment.pageUrl;

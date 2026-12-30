@@ -66,6 +66,23 @@ export function normalizePageUrl(pageUrl: string): string {
   }
 }
 
+/**
+ * Same site, or another preview of the same project:
+ * `<branch>--<service>--<projectId>.preview.<domain>`.
+ */
+export function isSameProjectUrl(pageUrl: string, currentUrl = globalScope.location?.href ?? ""): boolean {
+  try {
+    const target = new URL(pageUrl, currentUrl);
+    const current = new URL(currentUrl);
+    if (!/^https?:$/.test(target.protocol)) return false;
+    if (target.origin === current.origin) return true;
+    const project = current.host.match(/--([0-9a-f]{24}\.preview\..+)$/)?.[1];
+    return target.protocol === "https:" && project !== undefined && target.host.endsWith(`--${project}`);
+  } catch {
+    return false;
+  }
+}
+
 export function getPageUrl(): string {
   return normalizePageUrl(globalScope.location?.href ?? "");
 }
