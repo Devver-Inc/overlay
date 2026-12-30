@@ -682,8 +682,11 @@ export class DevverOverlay {
     );
   }
 
+  // The sign-in popup and the token cache key both need the organization, so a
+  // signed-in commenter is scoped to it, whatever the permission. The auth portal
+  // now requires it; without it, email_required previews could not sign in.
   private getAuthOrganizationId(): string | undefined {
-    return this.requiresAuthenticatedComments()
+    return this.commentConfig.mode === "api"
       ? this.commentConfig.organizationId
       : undefined;
   }
