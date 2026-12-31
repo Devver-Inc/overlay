@@ -13,7 +13,9 @@ import type {
 import { DevverOverlay } from "./core/DevverOverlay";
 import { globalScope } from "./core/globalScope";
 
-const DEVVER_API_BASE_URL = "https://app.devver.app/api/v1";
+// Previews are <name>.preview.<domain>: each environment has its own API.
+const PREVIEW_DOMAIN = globalScope.location?.hostname.split(".preview.")[1];
+const DEVVER_API_BASE_URL = `https://app.${PREVIEW_DOMAIN ?? "devver.app"}/api/v1`;
 const DEVVER_LOGTO_ENDPOINT = "https://auth.devver.app/";
 const DEVVER_LOGTO_APP_ID = "5snm68ihnddmunh487ee3";
 
